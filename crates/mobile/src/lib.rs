@@ -30,6 +30,27 @@ impl From<anyhow::Error> for JournalError {
     }
 }
 
+static EXPORT_PROGRESS: std::sync::Mutex<Option<Arc<memorious_core::export_archive::ArchiveProgress>>> =
+    std::sync::Mutex::new(None);
+
+/// How far a running archive export is: media files done of total. None when no export runs. Cheap, any thread.
+#[derive(uniffi::Record)]
+pub struct ExportProgress {
+    pub media_total: u64,
+    pub media_done: u64,
+    pub bytes_written: u64,
+}
+
+#[uniffi::export]
+pub fn export_progress() -> Option<ExportProgress> {
+    use std::sync::atomic::Ordering::Relaxed;
+    EXPORT_PROGRESS.lock().unwrap().as_ref().map(|p| ExportProgress {
+        media_total: p.media_total.load(Relaxed),
+        media_done: p.media_done.load(Relaxed),
+        bytes_written: p.bytes_written.load(Relaxed),
+    })
+}
+
 type Result<T> = std::result::Result<T, JournalError>;
 
 fn eph_item_json(i: &memorious_core::ephemeral::EphItem, me: &str) -> serde_json::Value {
@@ -95,9 +116,14 @@ pub fn open_journal(dir: String, password: String) -> Result<Arc<MobileJournal>>
     Ok(Arc::new(MobileJournal { node }))
 }
 
+/// A brand-new journal. `networked: false` stores the offline net config BEFORE the node starts, so a journal that begins on one
+/// device never makes a connection (no relay, no address lookup, no local discovery) until the owner turns the network on.
 #[uniffi::export]
-pub fn init_fresh(dir: String, password: String) -> Result<Arc<MobileJournal>> {
+pub fn init_fresh(dir: String, password: String, networked: bool) -> Result<Arc<MobileJournal>> {
     let journal = Journal::init(&PathBuf::from(dir), &password)?;
+    if !networked {
+        journal.set_net_config(&memorious_core::node::NetConfig::offline())?;
+    }
     journal.ensure_device_name(DEFAULT_DEVICE_NAME)?;
     journal.ensure_peer_join()?;
     journal.ensure_version_seen()?;
@@ -173,6 +199,17 @@ pub fn join_ticket(dir: String, ticket: String, password: String) -> Result<Arc<
 }
 
 impl MobileJournal {
+    fn offline(&self) -> bool {
+        self.node.journal().net_config().is_offline()
+    }
+
+    fn require_network(&self) -> Result<()> {
+        if self.offline() {
+            return Err(JournalError::Failure { msg: "the network is off".into() });
+        }
+        Ok(())
+    }
+
     /// `media.evicted = true` on entries whose blob this phone no longer holds
     /// (retention.rs) — the UI shows the transcript with a "pruned" marker
     /// instead of a play button that would fail.
@@ -275,6 +312,9 @@ impl MobileJournal {
     /// face — call it off the main thread). Same JSON shape as the server's
     /// POST /api/peers/ping.
     pub fn ping_peers_json(&self) -> Result<String> {
+        if self.offline() {
+            return Ok(serde_json::json!({ "pings": [] }).to_string());
+        }
         let pings = rt()
             .block_on(self.node.ping_peers(memorious_core::node::REACH_BUDGET))?;
         Ok(serde_json::json!({ "pings": pings }).to_string())
@@ -394,12 +434,18 @@ impl MobileJournal {
     }
     /// Push ephemeral state to every known peer now: an events-only sync, no media (blocking, bounded; call off the main thread).
     pub fn eph_push(&self) {
+        if self.offline() {
+            return;
+        }
         let _ = rt().block_on(self.node.ping_peers(memorious_core::node::REACH_BUDGET));
     }
     /// What this device should advertise on the local network (Bonjour service `_memorious._udp`): `{enabled, service, instance, port, txt}`,
     /// or `null` while the endpoint has no bound port. The iOS app registers it with the system and re-reads it now and then (the
     /// port changes when the network rotates).
     pub fn lan_advertisement_json(&self) -> Result<String> {
+        if self.offline() {
+            return Ok("null".into());
+        }
         Ok(serde_json::to_string(&self.node.lan_advertisement()).map_err(anyhow::Error::from)?)
     }
     /// The system Bonjour browser found a peer: its endpoint id (from the TXT record) and `ip:port` addresses.
@@ -417,6 +463,7 @@ impl MobileJournal {
     /// Try every way of reaching a peer, one at a time, and report what each found and did, as plain text (Debug network). Blocking, up
     /// to ~40 s when nothing answers: call off the main thread.
     pub fn probe_peer_text(&self, endpoint_id: String) -> Result<String> {
+        self.require_network()?;
         Ok(rt().block_on(self.node.probe_peer(&endpoint_id))?.to_text())
     }
     /// Rotate the network (see `Node::rotate_network`); returns how many devices stay. Blocking: call off the main thread.
@@ -447,6 +494,7 @@ impl MobileJournal {
     /// MCP over QUIC: mint a revocable agent ticket for a chat-client bridge.
     /// The key inside is shown only here. Answers only while the app runs.
     pub fn mint_agent_ticket(&self, name: String) -> Result<String> {
+        self.require_network()?;
         if name.trim().is_empty() {
             return Err(JournalError::Failure { msg: "name must not be empty".into() });
         }
@@ -460,6 +508,23 @@ impl MobileJournal {
 
     pub fn revoke_agent_key(&self, id: String) -> Result<()> {
         self.node.revoke_agent_key(&id)?;
+        Ok(())
+    }
+
+    /// Whether this journal may talk to other devices at all. False = the offline net config (see `NetConfig::offline`).
+    pub fn network_on(&self) -> bool {
+        !self.offline()
+    }
+
+    /// Turn networking on (the default config) or off (the offline config). Stored now, applied the next time the journal is
+    /// opened: the app closes and reopens it right after.
+    pub fn set_network(&self, on: bool) -> Result<()> {
+        let cfg = if on {
+            memorious_core::node::NetConfig::default()
+        } else {
+            memorious_core::node::NetConfig::offline()
+        };
+        self.node.journal().set_net_config(&cfg)?;
         Ok(())
     }
 
@@ -555,6 +620,7 @@ impl MobileJournal {
     }
 
     pub fn my_ticket(&self) -> Result<String> {
+        self.require_network()?;
         rt().block_on(self.node.dialable_addr())?;
         Ok(self.node.ticket()?)
     }
@@ -575,6 +641,37 @@ impl MobileJournal {
         .to_string())
     }
 
+    /// Write the lossless archive (every event as JSON Lines, schema, manifest, media as jpg/m4a/mp4) straight into a zip at
+    /// `zip_path`, with `prefix` as the zip's root folder. `media: false` leaves the media out (small and fast). Returns a JSON
+    /// report; progress can be read from `export_progress()` meanwhile. Blocking: call off the main thread.
+    pub fn export_archive(&self, zip_path: String, prefix: String, media: bool) -> Result<String> {
+        use memorious_core::export_archive::{export_archive, ArchiveOpts, ArchiveProgress, EventsEncoding, ZipSink};
+        let progress = Arc::new(ArchiveProgress::default());
+        *EXPORT_PROGRESS.lock().unwrap() = Some(progress.clone());
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let result = (|| -> anyhow::Result<_> {
+            let file = std::fs::File::create(&zip_path)?;
+            let mut sink = ZipSink::new(file, &prefix);
+            let opts = ArchiveOpts { events: EventsEncoding::Jsonl, media, progress: Some(progress) };
+            let report = rt().block_on(export_archive(&self.node, &mut sink, opts, now_ms))?;
+            sink.finish()?;
+            Ok(report)
+        })();
+        *EXPORT_PROGRESS.lock().unwrap() = None;
+        let report = result?;
+        Ok(json!({
+            "events": report.events,
+            "media": report.media_included,
+            "media_redacted": report.media_redacted,
+            "media_unavailable": report.media_unavailable,
+            "media_bytes": report.media_bytes,
+        })
+        .to_string())
+    }
+
     /// Release the network endpoint, the blob store and its database, so the
     /// app can delete the data dir (reset this device). The object is dead
     /// afterwards; drop it.
@@ -584,6 +681,7 @@ impl MobileJournal {
 
     /// Sync with the ticket's peer (or the last-used one). Returns a report JSON.
     pub fn sync_now(&self, ticket: Option<String>) -> Result<String> {
+        self.require_network()?;
         let journal = self.node.journal();
         let ticket_str = match ticket {
             Some(t) if !t.trim().is_empty() => t.trim().to_string(),
@@ -634,7 +732,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().join("j").to_string_lossy().to_string();
         assert_eq!(setup_state(d.clone()), "empty");
-        let j = init_fresh(d.clone(), "pw".into()).unwrap();
+        let j = init_fresh(d.clone(), "pw".into(), true).unwrap();
         assert_eq!(setup_state(d.clone()), "ready");
         // Wrong password never opens the journal.
         assert!(open_journal(d.clone(), "nope".into()).is_err());
@@ -699,5 +797,55 @@ mod tests {
         assert!(!keys.to_string().contains("memorious-mcp-"));
         j2.revoke_agent_key(keys[0]["id"].as_str().unwrap().into()).unwrap();
         assert_eq!(j2.agent_keys().unwrap(), "[]");
+    }
+
+    #[test]
+    fn a_journal_that_starts_on_one_device_is_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("j").to_string_lossy().to_string();
+        let j = init_fresh(d.clone(), "pw".into(), false).unwrap();
+        assert!(!j.network_on());
+        // the journal works as ever
+        j.capture_text("on one device".into()).unwrap();
+        assert!(j.feed(None, 10).unwrap().contains("on one device"));
+        // nothing that talks to another device does anything
+        assert!(j.sync_now(None).unwrap_err().to_string().contains("network is off"));
+        assert!(j.my_ticket().is_err());
+        assert!(j.mint_agent_ticket("laptop".into()).is_err());
+        assert!(j.probe_peer_text("x".into()).is_err());
+        assert_eq!(j.lan_advertisement_json().unwrap(), "null");
+        assert_eq!(j.ping_peers_json().unwrap(), r#"{"pings":[]}"#);
+        // the stored config is the offline one, and survives a reopen
+        j.close();
+        drop(j);
+        let j = open_journal(d.clone(), "pw".into()).unwrap();
+        assert!(!j.network_on());
+        // turning the network on is stored, applied on the next open
+        j.set_network(true).unwrap();
+        j.close();
+        drop(j);
+        let j = open_journal(d, "pw".into()).unwrap();
+        assert!(j.network_on());
+        assert!(j.my_ticket().is_ok());
+        let status: serde_json::Value = serde_json::from_str(&j.status_json().unwrap()).unwrap();
+        assert_eq!(status["net"]["relay_mode"], "default");
+    }
+
+    #[test]
+    fn the_archive_goes_straight_into_a_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("j").to_string_lossy().to_string();
+        let j = init_fresh(d, "pw".into(), false).unwrap();
+        j.capture_text("zipped words".into()).unwrap();
+        let out = dir.path().join("a.zip").to_string_lossy().to_string();
+        let report: serde_json::Value =
+            serde_json::from_str(&j.export_archive(out.clone(), "memorious-archive".into(), true).unwrap()).unwrap();
+        assert!(report["events"].as_u64().unwrap() >= 1);
+        assert!(export_progress().is_none());
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[..2], b"PK");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("memorious-archive/events.jsonl"));
+        assert!(text.contains("memorious-archive/manifest.json"));
     }
 }

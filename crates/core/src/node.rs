@@ -410,6 +410,19 @@ impl Default for NetConfig {
     }
 }
 
+impl NetConfig {
+    /// Nothing leaves this device: no relay, no public address lookup, no local discovery. The node still runs (it owns the journal
+    /// and the blob store); it just makes no connection of its own.
+    pub fn offline() -> Self {
+        Self { relay_mode: "disabled".into(), relay_urls: Vec::new(), public_lookup: false, local_discovery: false }
+    }
+
+    /// True when this config can never reach another device by itself (the shape `offline()` makes).
+    pub fn is_offline(&self) -> bool {
+        self.relay_mode == "disabled" && !self.public_lookup && !self.local_discovery
+    }
+}
+
 const NET_CONFIG_KEY: &str = "net_config";
 
 impl Journal {
