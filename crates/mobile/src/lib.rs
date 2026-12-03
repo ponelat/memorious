@@ -516,13 +516,35 @@ impl MobileJournal {
         !self.offline()
     }
 
-    /// Turn networking on (the default config) or off (the offline config). Stored now, applied the next time the journal is
-    /// opened: the app closes and reopens it right after.
-    pub fn set_network(&self, on: bool) -> Result<()> {
-        let cfg = if on {
-            memorious_core::node::NetConfig::default()
+    /// Where this journal's sync reaches: "off" (nothing connects), "lan" (the local network only) or "internet" (relays and/or the
+    /// public address lookup, as well as the local network).
+    pub fn net_level(&self) -> String {
+        let cfg = self.node.journal().net_config();
+        if cfg.is_offline() {
+            "off".into()
+        } else if cfg.uses_internet() {
+            "internet".into()
         } else {
-            memorious_core::node::NetConfig::offline()
+            "lan".into()
+        }
+    }
+
+    /// The stored network config as JSON (`relay_mode`, `relay_urls`, `public_lookup`, `local_discovery`), to fill the relay settings.
+    pub fn net_config_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(&self.node.journal().net_config()).map_err(anyhow::Error::from)?)
+    }
+
+    /// Set the sync level: "off", "lan", or "internet" (the default config: Memorious's relay, then iroh's, with address lookup).
+    /// Stored now, applied the next time the journal is opened: the app closes and reopens it right after. Fine-grained relay
+    /// settings go through `set_net_config`.
+    pub fn set_net_level(&self, level: String) -> Result<()> {
+        let cfg = match level.as_str() {
+            "off" => memorious_core::node::NetConfig::offline(),
+            "lan" => memorious_core::node::NetConfig::lan_only(),
+            "internet" => memorious_core::node::NetConfig::default(),
+            other => {
+                return Err(JournalError::Failure { msg: format!("unknown sync level: {other}") });
+            }
         };
         self.node.journal().set_net_config(&cfg)?;
         Ok(())
@@ -821,14 +843,35 @@ mod tests {
         let j = open_journal(d.clone(), "pw".into()).unwrap();
         assert!(!j.network_on());
         // turning the network on is stored, applied on the next open
-        j.set_network(true).unwrap();
+        j.set_net_level("lan".into()).unwrap();
         j.close();
         drop(j);
         let j = open_journal(d, "pw".into()).unwrap();
         assert!(j.network_on());
+        assert_eq!(j.net_level(), "lan");
         assert!(j.my_ticket().is_ok());
         let status: serde_json::Value = serde_json::from_str(&j.status_json().unwrap()).unwrap();
-        assert_eq!(status["net"]["relay_mode"], "default");
+        assert_eq!(status["net"]["relay_mode"], "disabled");
+        assert_eq!(status["net"]["local_discovery"], true);
+    }
+
+    #[test]
+    fn the_sync_ladder_has_three_rungs() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("j").to_string_lossy().to_string();
+        let j = init_fresh(d, "pw".into(), false).unwrap();
+        assert_eq!(j.net_level(), "off");
+        j.set_net_level("lan".into()).unwrap();
+        assert_eq!(j.net_level(), "lan");
+        j.set_net_level("internet".into()).unwrap();
+        assert_eq!(j.net_level(), "internet");
+        // fine-grained relay settings: iroh's relays only, no address lookup, still the internet rung
+        j.set_net_config(r#"{"relay_mode":"n0","relay_urls":[],"public_lookup":false,"local_discovery":true}"#.into()).unwrap();
+        assert_eq!(j.net_level(), "internet");
+        assert!(j.net_config_json().unwrap().contains("\"n0\""));
+        assert!(j.set_net_level("sideways".into()).is_err());
+        j.set_net_level("off".into()).unwrap();
+        assert!(!j.network_on());
     }
 
     #[test]

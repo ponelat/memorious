@@ -417,9 +417,19 @@ impl NetConfig {
         Self { relay_mode: "disabled".into(), relay_urls: Vec::new(), public_lookup: false, local_discovery: false }
     }
 
+    /// Devices on the same local network only: direct connections and local discovery, no relay and no address lookup.
+    pub fn lan_only() -> Self {
+        Self { relay_mode: "disabled".into(), relay_urls: Vec::new(), public_lookup: false, local_discovery: true }
+    }
+
     /// True when this config can never reach another device by itself (the shape `offline()` makes).
     pub fn is_offline(&self) -> bool {
         self.relay_mode == "disabled" && !self.public_lookup && !self.local_discovery
+    }
+
+    /// True when this config reaches past the local network: a relay, or the public address lookup.
+    pub fn uses_internet(&self) -> bool {
+        self.relay_mode != "disabled" || self.public_lookup
     }
 }
 
@@ -843,9 +853,10 @@ async fn bind_endpoint(journal: &Journal, secret_key: SecretKey) -> Result<(Endp
         _ => iroh::RelayMode::Custom(default_relay_map()?),
     };
     let mut builder = Endpoint::builder(presets::Minimal).secret_key(secret_key).relay_mode(relay_mode);
-    // An offline journal must not touch the local network at all. iroh's port mapper probes the router (UPnP, PCP, NAT-PMP), which
-    // is local-network traffic: iOS shows the "find devices on your local network" prompt for it.
-    if cfg.is_offline() {
+    // iroh's port mapper probes the router (UPnP, PCP, NAT-PMP): local-network traffic, and iOS shows its "find devices on your local
+    // network" prompt for it. It only helps reach across the internet, so a journal that stays off the internet (offline, or local
+    // network only) never runs it.
+    if !cfg.uses_internet() {
         builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
     }
     if cfg.public_lookup {
