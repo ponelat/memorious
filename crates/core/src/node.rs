@@ -843,6 +843,11 @@ async fn bind_endpoint(journal: &Journal, secret_key: SecretKey) -> Result<(Endp
         _ => iroh::RelayMode::Custom(default_relay_map()?),
     };
     let mut builder = Endpoint::builder(presets::Minimal).secret_key(secret_key).relay_mode(relay_mode);
+    // An offline journal must not touch the local network at all. iroh's port mapper probes the router (UPnP, PCP, NAT-PMP), which
+    // is local-network traffic: iOS shows the "find devices on your local network" prompt for it.
+    if cfg.is_offline() {
+        builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
+    }
     if cfg.public_lookup {
         use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
         builder = builder
