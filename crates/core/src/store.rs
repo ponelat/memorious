@@ -105,7 +105,16 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.pragma_update(None, "rekey", format!("x'{db_key_hex}'"))
             .context("rekey database")?;
-        Ok(())
+        // Rekey rewrites every page through the WAL; until a checkpoint the main file still carries the OLD key, so a process that
+        // is killed afterwards (iOS does this to a backgrounded app) leaves a file the new password does not open. Fold it in now.
+        for _ in 0..50 {
+            let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).context("checkpoint after rekey")?;
+            if busy == 0 {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        anyhow::bail!("the database could not be fully re-keyed (it is busy); try again")
     }
 
     // ---- meta ----
