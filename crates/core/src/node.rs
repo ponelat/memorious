@@ -837,6 +837,36 @@ pub fn default_relay_map() -> Result<iroh::RelayMap> {
     Ok(map)
 }
 
+const NET_PORTS_KEY: &str = "net_ports";
+
+/// The UDP ports (IPv4, IPv6) this device's endpoint was last bound to.
+fn stored_ports(journal: &Journal) -> (Option<u16>, Option<u16>) {
+    journal
+        .store
+        .meta_get(NET_PORTS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|b| serde_json::from_slice::<(Option<u16>, Option<u16>)>(&b).ok())
+        .unwrap_or((None, None))
+}
+
+/// Keep the ports the endpoint ended up on, for the next start.
+fn remember_ports(journal: &Journal, endpoint: &Endpoint) {
+    let (mut v4, mut v6) = (None, None);
+    for a in endpoint.bound_sockets() {
+        match a {
+            std::net::SocketAddr::V4(a) if a.port() != 0 => v4 = Some(a.port()),
+            std::net::SocketAddr::V6(a) if a.port() != 0 => v6 = Some(a.port()),
+            _ => {}
+        }
+    }
+    if (v4, v6) != stored_ports(journal) {
+        if let Ok(b) = serde_json::to_vec(&(v4, v6)) {
+            let _ = journal.store.meta_set(NET_PORTS_KEY, &b);
+        }
+    }
+}
+
 /// Bind an iroh endpoint with this device's key, shaped by the journal's per-device net config (presets::N0 minus whatever the owner
 /// turned off).
 async fn bind_endpoint(journal: &Journal, secret_key: SecretKey) -> Result<(Endpoint, connect::Resolvers)> {
@@ -852,21 +882,53 @@ async fn bind_endpoint(journal: &Journal, secret_key: SecretKey) -> Result<(Endp
         "n0" => iroh::endpoint::default_relay_mode(),
         _ => iroh::RelayMode::Custom(default_relay_map()?),
     };
-    let mut builder = Endpoint::builder(presets::Minimal).secret_key(secret_key).relay_mode(relay_mode);
-    // iroh's port mapper probes the router (UPnP, PCP, NAT-PMP): local-network traffic, and iOS shows its "find devices on your local
-    // network" prompt for it. It only helps reach across the internet, so a journal that stays off the internet (offline, or local
-    // network only) never runs it.
-    if !cfg.uses_internet() {
-        builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
-    }
-    if cfg.public_lookup {
-        use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
-        builder = builder
-            .address_lookup(PkarrPublisher::n0_dns())
-            .address_lookup(PkarrResolver::n0_dns())
-            .address_lookup(DnsAddressLookup::n0_dns());
-    }
-    let endpoint = builder.bind().await.context("bind iroh endpoint")?;
+    // The endpoint is bound twice at most: first on the UDP ports it had last time (an invite carries them, so a port that moved on every
+    // start made every earlier invite point at nothing), then, if one of those is taken, on fresh ones.
+    let build = |ports: Option<(Option<u16>, Option<u16>)>| -> Result<iroh::endpoint::Builder> {
+        let mut builder = Endpoint::builder(presets::Minimal).secret_key(secret_key.clone()).relay_mode(relay_mode.clone());
+        // iroh's port mapper probes the router (UPnP, PCP, NAT-PMP): local-network traffic, and iOS shows its "find devices on your
+        // local network" prompt for it. It only helps reach across the internet, so a journal that stays off the internet (offline, or
+        // local network only) never runs it.
+        if !cfg.uses_internet() {
+            builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
+        }
+        if cfg.public_lookup {
+            use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
+            builder = builder
+                .address_lookup(PkarrPublisher::n0_dns())
+                .address_lookup(PkarrResolver::n0_dns())
+                .address_lookup(DnsAddressLookup::n0_dns());
+        }
+        if let Some((v4, v6)) = ports {
+            if let Some(port) = v4 {
+                builder = builder
+                    .bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
+                    .map_err(|e| anyhow::anyhow!("bad ipv4 port {port}: {e:?}"))?;
+            }
+            if let Some(port) = v6 {
+                // IPv6 is optional: a host without it still starts
+                builder = builder
+                    .bind_addr_with_opts(
+                        std::net::SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), port),
+                        iroh::endpoint::BindOpts::default().set_is_required(false),
+                    )
+                    .map_err(|e| anyhow::anyhow!("bad ipv6 port {port}: {e:?}"))?;
+            }
+        }
+        Ok(builder)
+    };
+    let stored = stored_ports(journal);
+    let endpoint = match stored {
+        (None, None) => build(None)?.bind().await.context("bind iroh endpoint")?,
+        ports => match build(Some(ports))?.bind().await {
+            Ok(ep) => ep,
+            Err(e) => {
+                tracing::debug!("could not reuse the last ports {ports:?} ({e:#}); binding new ones");
+                build(None)?.bind().await.context("bind iroh endpoint")?
+            }
+        },
+    };
+    remember_ports(journal, &endpoint);
     let mut resolvers = connect::Resolvers::default();
     if cfg.public_lookup {
         resolvers.dns = Some(Arc::new(iroh::address_lookup::DnsAddressLookup::n0_dns().build()));
