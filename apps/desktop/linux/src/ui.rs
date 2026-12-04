@@ -1691,7 +1691,7 @@ impl Ui {
         body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         body.append(&label("Network settings"));
         let relay = gtk::DropDown::from_strings(&[
-            "Default public relays",
+            "Memorious relay",
             "Custom relays",
             "Direct connections only",
         ]);
@@ -1708,6 +1708,8 @@ impl Ui {
         relay.connect_selected_notify(move |relay| urls.set_sensitive(relay.selected() == 1));
         let lookup =
             gtk::CheckButton::with_label("Publish and resolve addresses with public lookup");
+        // No public address lookup exists any more (the engine never contacts a third party); nothing to show.
+        lookup.set_visible(false);
         body.append(&lookup);
         let network_note = label("Network changes apply when this journal restarts. In background mode, stop the background journal from the tray, then reopen Memorious.");
         body.append(&network_note);
@@ -1749,7 +1751,7 @@ impl Ui {
             let mode = match relay.selected() { 1 => "custom", 2 => "disabled", _ => "default" };
             let buffer = relay_urls.buffer();
             let urls = if mode == "custom" { buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).lines().map(str::trim).filter(|url| !url.is_empty()).map(str::to_owned).collect::<Vec<_>>() } else { vec![] };
-            let net = json!({"relay_mode":mode, "relay_urls":urls, "public_lookup":lookup.is_active()});
+            let net = json!({"relay_mode":mode, "relay_urls":urls, "public_lookup":false});
             let button = button.clone();
             button.set_sensitive(false);
             let note = network_note.clone();

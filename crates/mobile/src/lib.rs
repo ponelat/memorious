@@ -934,7 +934,7 @@ mod tests {
         j.set_net_config(r#"{"relay_mode":"n0","relay_urls":[],"public_lookup":false,"local_discovery":true}"#.into()).unwrap();
         assert_eq!(j.net_level(), "internet");
         let read = j.net_config_json().unwrap();
-        assert!(read.contains("\"use_memorious\":false") && read.contains("\"use_n0\":true"), "{read}");
+        assert!(read.contains("\"use_memorious\":true") && read.contains("\"use_n0\":false"), "{read}");
         assert!(j.set_net_level("sideways".into()).is_err());
         j.set_net_level("off".into()).unwrap();
         assert!(!j.network_on());

@@ -71,26 +71,26 @@ async fn the_probe_names_what_each_channel_found_and_what_reached_the_peer() {
 }
 
 #[test]
-fn the_default_relays_are_ours_first_then_all_of_n0s() {
+fn the_default_relay_is_ours_alone() {
     let map = memorious_core::node::default_relay_map().unwrap();
     let urls: Vec<String> = map.urls::<Vec<_>>().iter().map(|u| u.to_string()).collect();
-    assert!(urls.iter().any(|u| u.starts_with("https://relay.memorious.app")), "{urls:?}");
-    assert!(urls.len() >= 3, "ours plus n0's: {urls:?}");
-    let n0 = iroh::endpoint::default_relay_mode().relay_map();
-    for u in n0.urls::<Vec<_>>() {
-        assert!(map.contains(&u), "n0 relay {u} is in the default map");
-    }
+    assert_eq!(urls.len(), 1, "{urls:?}");
+    assert!(urls[0].starts_with("https://relay.memorious.app"), "{urls:?}");
 }
 
+/// No third party is ever contacted: whatever an older build or a client asked for, n0's relays and its DNS/pkarr address lookup
+/// read back as off, and the relays in use are Memorious's and the owner's own.
 #[tokio::test]
-async fn n0_only_is_a_mode_and_validates() {
+async fn no_third_party_relay_or_lookup_survives_in_any_config() {
     let dir = tempdir().unwrap();
     let j = Journal::init(&dir.path().join("j"), "pw").unwrap();
-    let cfg = NetConfig { relay_mode: "n0".into(), relay_urls: vec![], public_lookup: true, local_discovery: true, ..Default::default() };
-    j.set_net_config(&cfg).unwrap();
+    let ask = NetConfig { relay_mode: "n0".into(), relay_urls: vec![], public_lookup: true, local_discovery: true, use_n0: true, ..Default::default() };
+    j.set_net_config(&ask).unwrap();
     let read = j.net_config();
-    assert!(!read.use_memorious && read.use_n0, "an old n0-only config reads as: iroh on, Memorious off");
-    assert!(read.relay_urls_in_use().iter().all(|u| !u.contains("memorious.app")));
+    assert!(read.use_memorious && !read.use_n0 && !read.public_lookup, "{read:?}");
+    assert_eq!(read.relay_urls_in_use(), vec!["https://relay.memorious.app".to_string()]);
+    assert!(NetConfig::default().relay_urls_in_use().iter().all(|u| u.contains("memorious.app")));
+    assert!(!NetConfig::default().public_lookup && !NetConfig::default().use_n0);
     assert_eq!(NetConfig::default().relay_mode, "default");
 }
 

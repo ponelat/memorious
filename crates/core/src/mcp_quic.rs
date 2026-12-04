@@ -188,7 +188,10 @@ pub struct McpClient {
 impl McpClient {
     pub async fn connect(ticket: &str) -> Result<Self> {
         let t = AgentTicket::decode(ticket)?;
-        let endpoint = Endpoint::builder(presets::N0).bind().await.context("bind iroh endpoint")?;
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(iroh::RelayMode::Custom(crate::node::default_relay_map()?))
+            .bind()
+            .await.context("bind iroh endpoint")?;
         let conn = tokio::time::timeout(std::time::Duration::from_secs(15), endpoint.connect(t.addr.to_addr()?, MCP_ALPN))
             .await
             .context("peer unreachable (timed out)")??;

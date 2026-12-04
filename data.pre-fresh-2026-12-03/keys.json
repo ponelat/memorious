@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "kdf": "argon2id",
+  "salt": "bCY7cdqHJeTpgfQPmeaBXg==",
+  "m_cost": 65536,
+  "t_cost": 3,
+  "p_cost": 1
+}

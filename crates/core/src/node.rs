@@ -441,10 +441,10 @@ impl Default for NetConfig {
         Self {
             relay_mode: "default".into(),
             relay_urls: Vec::new(),
-            public_lookup: true,
+            public_lookup: false,
             local_discovery: true,
             use_memorious: true,
-            use_n0: true,
+            use_n0: false,
             custom_relays: Vec::new(),
         }
     }
@@ -454,10 +454,13 @@ impl NetConfig {
     /// The relay choice in its current form. Older stored configs said it with `relay_mode` alone ("n0" = iroh's only, "custom" =
     /// `relay_urls` only); this turns those into the switches, so everything after sees one shape.
     pub fn normalized(mut self) -> Self {
+        // No third party is ever contacted: not n0's relays, not n0's DNS/pkarr address lookup (and with it the public DHT). Configs
+        // saved by older builds that asked for them read back without.
+        self.use_n0 = false;
+        self.public_lookup = false;
         match self.relay_mode.as_str() {
             "n0" => {
-                self.use_memorious = false;
-                self.use_n0 = true;
+                self.use_memorious = true;
                 self.relay_mode = "default".into();
             }
             "custom" => {
@@ -483,11 +486,6 @@ impl NetConfig {
         let mut out = Vec::new();
         if self.use_memorious {
             out.push(MEMORIOUS_RELAY.to_string());
-        }
-        if self.use_n0 {
-            for relay in iroh::endpoint::default_relay_mode().relay_map().relays::<Vec<_>>() {
-                out.push(relay.url.to_string());
-            }
         }
         out.extend(self.custom_relays.iter().filter(|c| c.enabled).map(|c| c.url.clone()));
         out
@@ -915,15 +913,10 @@ impl n0_future::Stream for BlobPlaintext {
 /// Memorious's own relay, tried first by every device that has not been configured otherwise.
 pub const MEMORIOUS_RELAY: &str = "https://relay.memorious.app";
 
-/// The relays of the default mode: Memorious's own first, then every one of n0's. A device connects through whichever answers
-/// nearest and can reach a peer homed on any of them, so devices on different lists still meet.
+/// The relay of the default config: Memorious's own, and nobody else's.
 pub fn default_relay_map() -> Result<iroh::RelayMap> {
     let own: iroh::RelayUrl = MEMORIOUS_RELAY.parse().context("bad built-in relay url")?;
-    let map = iroh::RelayMap::from_iter([own]);
-    for relay in iroh::endpoint::default_relay_mode().relay_map().relays::<Vec<_>>() {
-        map.insert(relay.url.clone(), relay);
-    }
-    Ok(map)
+    Ok(iroh::RelayMap::from_iter([own]))
 }
 
 const NET_PORTS_KEY: &str = "net_ports";
@@ -964,11 +957,6 @@ async fn bind_endpoint(journal: &Journal, secret_key: SecretKey) -> Result<(Endp
         iroh::RelayMode::Disabled
     } else {
         let map = iroh::RelayMap::empty();
-        if cfg.use_n0 {
-            for relay in iroh::endpoint::default_relay_mode().relay_map().relays::<Vec<_>>() {
-                map.insert(relay.url.clone(), relay);
-            }
-        }
         let mut own = Vec::new();
         if cfg.use_memorious {
             own.push(MEMORIOUS_RELAY.to_string());
@@ -991,13 +979,6 @@ async fn bind_endpoint(journal: &Journal, secret_key: SecretKey) -> Result<(Endp
         // local network only) never runs it.
         if !cfg.uses_internet() {
             builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
-        }
-        if cfg.public_lookup {
-            use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
-            builder = builder
-                .address_lookup(PkarrPublisher::n0_dns())
-                .address_lookup(PkarrResolver::n0_dns())
-                .address_lookup(DnsAddressLookup::n0_dns());
         }
         if let Some((v4, v6)) = ports {
             if let Some(port) = v4 {
@@ -1030,9 +1011,6 @@ async fn bind_endpoint(journal: &Journal, secret_key: SecretKey) -> Result<(Endp
     };
     remember_ports(journal, &endpoint);
     let mut resolvers = connect::Resolvers::default();
-    if cfg.public_lookup {
-        resolvers.dns = Some(Arc::new(iroh::address_lookup::DnsAddressLookup::n0_dns().build()));
-    }
     // not on iOS: raw multicast there needs Apple's entitlement; the app uses the system Bonjour instead (lan.rs)
     if cfg.local_discovery && !cfg!(target_os = "ios") {
         // best effort: a host with no multicast (a container, a locked-down network) simply has no local discovery
@@ -3092,7 +3070,7 @@ mod tests {
         // Nothing stored yet: the n0 defaults, public lookup on.
         let cfg = j.net_config();
         assert_eq!(cfg.relay_mode, "default");
-        assert!(cfg.public_lookup);
+        assert!(!cfg.public_lookup && !cfg.use_n0, "no third party by default");
 
         // Custom relays must parse as URLs; garbage is refused.
         let bad = NetConfig {
