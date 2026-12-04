@@ -46,3 +46,12 @@ async fn a_knock_arrives_at_a_local_network_only_device_from_one_with_relays_on(
 async fn a_knock_arrives_at_a_device_on_relays_from_a_local_network_only_one() {
     knock_over(NetConfig::default(), NetConfig::lan_only()).await;
 }
+
+#[tokio::test]
+async fn an_invite_says_which_channels_the_inviter_has() {
+    let dir = tempdir().unwrap();
+    let lan = spawn(&dir.path().join("lan"), None, NetConfig::lan_only()).await;
+    lan.dialable_addr().await.unwrap();
+    let t = JournalTicket::decode(&lan.ticket_with_relay().await.unwrap()).unwrap();
+    assert_eq!(t.channels().unwrap(), (true, false), "a local-network-only device: local addresses, no relay, and no waiting for one");
+}

@@ -1493,6 +1493,17 @@ impl Node {
         crate::mcp_quic::revoke_key(&self.journal, id)
     }
 
+    /// [`Self::ticket`], with the home relay in it when this device uses relays: the relay is learned a moment after the first direct
+    /// address (just after a start, or a change of sync switches), and an invite made before that would say "no relay" for a device that
+    /// has one. Waits a few seconds for it; a device that uses no relay does not wait.
+    pub async fn ticket_with_relay(&self) -> Result<String> {
+        let addr = self.addr_with_relay().await;
+        if addr.addrs.is_empty() {
+            bail!("endpoint address not ready yet");
+        }
+        Ok(JournalTicket::new(self.journal.secret(), self.journal.door(), &addr).encode())
+    }
+
     /// Pairing ticket for this journal, pointing at this peer.
     pub fn ticket(&self) -> Result<String> {
         let addr = self.ep().addr();

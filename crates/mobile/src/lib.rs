@@ -674,7 +674,8 @@ impl MobileJournal {
     pub fn my_ticket(&self) -> Result<String> {
         self.require_network()?;
         rt().block_on(self.node.dialable_addr())?;
-        Ok(self.node.ticket()?)
+        // with the relay in it when this device uses relays, so a joiner can see and use that channel
+        Ok(rt().block_on(self.node.ticket_with_relay())?)
     }
 
     /// Write the markdown mirror (`YYYY/MM/DD.md` + `media/`, see
