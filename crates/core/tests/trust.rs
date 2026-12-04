@@ -267,6 +267,93 @@ async fn a_join_without_a_password_asks_for_it_after_the_accept_and_every_try_is
     b.shutdown().await;
 }
 
+/// The owner accepts the one knock; if `type_after_ask` is given, a person types it when asked for the password (and the owner's
+/// password is changed to `change_to` first, if given, at that moment).
+async fn run_join(
+    a: std::sync::Arc<Node>,
+    b_root: std::path::PathBuf,
+    ticket: String,
+    first_password: &str,
+    first_is_a_guess: bool,
+    when_asked: Option<(Option<&'static str>, &'static str)>,
+) -> anyhow::Result<(Node, String)> {
+    use memorious_core::node::{join_progress, provide_passcode, AskState};
+    let owner = a.clone();
+    let person = tokio::spawn(async move {
+        let mut accepted = false;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let ks = owner.journal().knocks(memorious_core::store::now_ms()).unwrap();
+            if let (false, Some(k)) = (accepted, ks.first()) {
+                owner.accept_knock(&k.endpoint_id).unwrap();
+                accepted = true;
+            }
+            if let (Some((change_to, typed)), Some(p)) = (when_asked, join_progress()) {
+                if p.state == AskState::NeedsPasscode {
+                    if let Some(new) = change_to {
+                        owner.journal().rotate_master_password(new).unwrap(); // the owner changes it while the joiner is being asked
+                    }
+                    provide_passcode(typed.into());
+                    return;
+                }
+            }
+            if when_asked.is_none() && accepted {
+                return;
+            }
+        }
+    });
+    let r = Node::pair_from_ticket_prompting(&b_root, &ticket, first_password, first_is_a_guess).await;
+    let _ = person.await;
+    r.map(|(n, _, used)| (n, used))
+}
+
+#[tokio::test]
+async fn a_journal_whose_password_was_changed_is_joined_with_the_new_password() {
+    let _one_at_a_time = ASKING.lock().await;
+    let dir = tempdir().unwrap();
+    let ja = strict(&dir.path().join("a"));
+    ja.capture_text("hello").unwrap();
+    ja.rotate_master_password("changed-later").unwrap(); // the owner changes it before anyone joins
+    let a = std::sync::Arc::new(Node::spawn(ja).await.unwrap());
+    let ticket = a.ticket().unwrap();
+    let (b, used) = run_join(a.clone(), dir.path().join("b"), ticket, "changed-later", true, None).await.expect("the new password joins");
+    assert_eq!(used, "changed-later");
+    assert_eq!(b.journal().list().unwrap().len(), 1);
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_old_password_no_longer_joins_after_a_change_and_the_new_one_does() {
+    let _one_at_a_time = ASKING.lock().await;
+    let dir = tempdir().unwrap();
+    let ja = strict(&dir.path().join("a"));
+    ja.capture_text("hello").unwrap();
+    ja.rotate_master_password("changed-later").unwrap();
+    let a = std::sync::Arc::new(Node::spawn(ja).await.unwrap());
+    let ticket = a.ticket().unwrap();
+    // typed the old one first; asked again; types the new one
+    let (b, used) = run_join(a.clone(), dir.path().join("b"), ticket, "pw", true, Some((None, "changed-later"))).await.expect("then the new one joins");
+    assert_eq!(used, "changed-later");
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_password_changed_while_a_join_is_waiting_for_it_is_the_one_that_works() {
+    let _one_at_a_time = ASKING.lock().await;
+    let dir = tempdir().unwrap();
+    let ja = strict(&dir.path().join("a"));
+    ja.capture_text("hello").unwrap();
+    let a = std::sync::Arc::new(Node::spawn(ja).await.unwrap());
+    let ticket = a.ticket().unwrap();
+    // the joiner is accepted and asked for the password (placeholder, none typed); meanwhile the owner changes the password; the
+    // person types the changed one
+    let (b, used) = run_join(a.clone(), dir.path().join("b"), ticket, "never-typed", false, Some((Some("changed-while-waiting"), "changed-while-waiting")))
+        .await
+        .expect("the changed password works");
+    assert_eq!(used, "changed-while-waiting");
+    b.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_second_join_is_refused_before_it_touches_the_first_ones_journal() {
     let _one_at_a_time = ASKING.lock().await;
