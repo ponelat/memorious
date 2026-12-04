@@ -853,7 +853,7 @@ impl n0_future::Stream for BlobPlaintext {
 }
 
 /// Memorious's own relay, tried first by every device that has not been configured otherwise.
-pub const MEMORIOUS_RELAY: &str = "https://relay.ponelat.com";
+pub const MEMORIOUS_RELAY: &str = "https://relay.memorious.app";
 
 /// The relays of the default mode: Memorious's own first, then every one of n0's. A device connects through whichever answers
 /// nearest and can reach a peer homed on any of them, so devices on different lists still meet.

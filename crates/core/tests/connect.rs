@@ -74,7 +74,7 @@ async fn the_probe_names_what_each_channel_found_and_what_reached_the_peer() {
 fn the_default_relays_are_ours_first_then_all_of_n0s() {
     let map = memorious_core::node::default_relay_map().unwrap();
     let urls: Vec<String> = map.urls::<Vec<_>>().iter().map(|u| u.to_string()).collect();
-    assert!(urls.iter().any(|u| u.starts_with("https://relay.ponelat.com")), "{urls:?}");
+    assert!(urls.iter().any(|u| u.starts_with("https://relay.memorious.app")), "{urls:?}");
     assert!(urls.len() >= 3, "ours plus n0's: {urls:?}");
     let n0 = iroh::endpoint::default_relay_mode().relay_map();
     for u in n0.urls::<Vec<_>>() {
