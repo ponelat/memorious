@@ -1010,16 +1010,20 @@ impl Journal {
         })
     }
 
-    /// Disk footprint of the database and blob store.
+    /// Disk footprint of the database and blob store: what the journal's content takes, not the empty stores' own overhead. The
+    /// blob store's index file starts out at 1 MiB + 8 KiB (pre-allocated) and the database's shared-memory scratch file is just an index,
+    /// so a journal with one text entry reads as a few hundred KB of database and no media, not 1 MB of media.
     pub fn storage_usage(&self) -> Result<StorageUsage> {
+        const BLOB_INDEX_BASELINE: u64 = (1 << 20) + 8192;
         let mut db_bytes = 0;
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in ["", "-wal"] {
             let path = self.root.join(format!("db.sqlite{suffix}"));
             if let Ok(meta) = std::fs::metadata(&path) {
                 db_bytes += meta.len();
             }
         }
         let mut blobs_bytes = 0;
+        let mut index_bytes = 0;
         let mut stack = vec![self.blobs_dir()];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -1027,11 +1031,15 @@ impl Journal {
                 let Ok(meta) = entry.metadata() else { continue };
                 if meta.is_dir() {
                     stack.push(entry.path());
+                } else if entry.file_name() == "blobs.db" {
+                    index_bytes += meta.len();
                 } else {
                     blobs_bytes += meta.len();
                 }
             }
         }
+        // small blobs live inside the index file, so what it holds beyond its empty size is media too
+        blobs_bytes += index_bytes.saturating_sub(BLOB_INDEX_BASELINE);
         Ok(StorageUsage { db_bytes, blobs_bytes })
     }
 
