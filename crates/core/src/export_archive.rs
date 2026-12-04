@@ -29,7 +29,7 @@ use n0_future::StreamExt;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::event::{Event, EventKind, MediaKind};
+use crate::event::{EventKind, MediaKind};
 use crate::node::{BlobOpenError, Node};
 
 pub const FORMAT: &str = "memorious-archive";
@@ -186,17 +186,13 @@ fn media_facts(kind: MediaKind) -> (&'static str, &'static str, &'static str) {
 /// Write the archive. `now_ms` is the export time recorded in the manifest.
 pub async fn export_archive(node: &Node, sink: &mut dyn ArchiveSink, opts: ArchiveOpts, now_ms: i64) -> Result<ArchiveReport> {
     let journal = node.journal();
-    let events: Vec<Event> = journal.store.all_events()?;
     let redacted = journal.store.redacted_ids()?;
-    let mut report = ArchiveReport { events: events.len(), ..Default::default() };
+    let mut report = ArchiveReport::default();
     let prog = opts.progress.clone();
+    // Known before the walk (sum of heads). The walk itself never holds the log:
+    // one event is encoded, written, and dropped before the next row is read.
     if let Some(p) = &prog {
-        p.events_total.store(events.len() as u64, Ordering::Relaxed);
-        let n = events
-            .iter()
-            .filter(|e| e.kind == EventKind::Capture && e.payload.media_kind().is_some() && !redacted.contains(&e.event_id))
-            .count();
-        p.media_total.store(if opts.media { n as u64 } else { 0 }, Ordering::Relaxed);
+        p.events_total.store(journal.events_total().unwrap_or(0), Ordering::Relaxed);
     }
 
     sink.put("README.md", README.as_bytes())?;
@@ -210,49 +206,77 @@ pub async fn export_archive(node: &Node, sink: &mut dyn ArchiveSink, opts: Archi
     };
     sink.begin(events_file)?;
     let mut hasher = Sha256::new();
-    let mut emit = |sink: &mut dyn ArchiveSink, bytes: &[u8]| -> Result<()> {
-        hasher.update(bytes);
-        sink.write(bytes)
-    };
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    let mut count = 0usize;
+    let mut first_at: Option<i64> = None;
+    let mut last_at: Option<i64> = None;
+    // event id, hash, kind, redacted — the media pass runs after the store lock is released
+    let mut media_rows: Vec<(String, String, MediaKind, bool)> = Vec::new();
     if opts.events == EventsEncoding::Json {
-        emit(sink, b"[\n")?;
+        hasher.update(b"[\n");
+        sink.write(b"[\n")?;
     }
-    for (i, e) in events.iter().enumerate() {
-        let line = serde_json::to_string(e)?;
-        match opts.events {
-            EventsEncoding::Jsonl => {
-                emit(sink, line.as_bytes())?;
-                emit(sink, b"\n")?;
-            }
-            EventsEncoding::Json => {
-                if i > 0 {
-                    emit(sink, b",\n")?;
-                }
-                emit(sink, line.as_bytes())?;
-            }
+    // A page at a time, and the store lock is dropped before the bytes hit the zip,
+    // so a capture during a long export is not stuck behind the whole log.
+    let mut cursor: Option<(i64, String)> = None;
+    loop {
+        let page = journal.store.events_in_order_page(cursor.as_ref().map(|(at, id)| (*at, id.as_str())), 64)?;
+        if page.is_empty() {
+            break;
         }
-        *by_kind.entry(kind_name(&e.kind)).or_default() += 1;
+        for e in &page {
+            let line = serde_json::to_string(e)?;
+            match opts.events {
+                EventsEncoding::Jsonl => {
+                    hasher.update(line.as_bytes());
+                    sink.write(line.as_bytes())?;
+                    hasher.update(b"\n");
+                    sink.write(b"\n")?;
+                }
+                EventsEncoding::Json => {
+                    if count > 0 {
+                        hasher.update(b",\n");
+                        sink.write(b",\n")?;
+                    }
+                    hasher.update(line.as_bytes());
+                    sink.write(line.as_bytes())?;
+                }
+            }
+            *by_kind.entry(kind_name(&e.kind)).or_default() += 1;
+            if first_at.is_none() {
+                first_at = Some(e.recorded_at);
+            }
+            last_at = Some(e.recorded_at);
+            count += 1;
+            if e.kind == EventKind::Capture {
+                if let (Some(kind), Some(hash)) = (e.payload.media_kind(), e.blob_hash()) {
+                    media_rows.push((e.event_id.clone(), hash.to_string(), kind, redacted.contains(&e.event_id)));
+                }
+            }
+            cursor = Some((e.recorded_at, e.event_id.clone()));
+        }
     }
     if opts.events == EventsEncoding::Json {
-        emit(sink, b"\n]\n")?;
+        hasher.update(b"\n]\n");
+        sink.write(b"\n]\n")?;
     }
     let events_sha = hex(&hasher.finalize());
+    report.events = count;
+    if let Some(p) = &prog {
+        p.events_total.store(count as u64, Ordering::Relaxed);
+        let n = media_rows.iter().filter(|r| !r.3).count();
+        p.media_total.store(if opts.media { n as u64 } else { 0 }, Ordering::Relaxed);
+    }
 
     // media
     let mut media = Vec::new();
     let mut written: BTreeMap<String, (String, u64)> = BTreeMap::new(); // hash -> (sha256, bytes)
-    for e in &events {
-        if e.kind != EventKind::Capture {
-            continue;
-        }
-        let Some(kind) = e.payload.media_kind() else { continue };
-        let Some(hash) = e.blob_hash().map(str::to_string) else { continue };
-        let (kname, ext, mime) = media_facts(kind);
+    for (event_id, hash, kind, is_redacted) in &media_rows {
+        let (kname, ext, mime) = media_facts(*kind);
         let path = format!("media/{hash}.{ext}");
-        let mut entry = json!({ "event_id": e.event_id, "hash": hash, "kind": kname, "mime": mime });
+        let mut entry = json!({ "event_id": event_id, "hash": hash, "kind": kname, "mime": mime });
 
-        if redacted.contains(&e.event_id) {
+        if *is_redacted {
             entry["status"] = "redacted".into();
             entry["reason"] = "the capture was redacted: its events are present, its bytes are left out".into();
             report.media_redacted += 1;
@@ -260,14 +284,14 @@ pub async fn export_archive(node: &Node, sink: &mut dyn ArchiveSink, opts: Archi
             entry["status"] = "unavailable".into();
             entry["reason"] = "exported without media".into();
             report.media_unavailable += 1;
-        } else if let Some((sha, bytes)) = written.get(&hash) {
+        } else if let Some((sha, bytes)) = written.get(hash) {
             entry["status"] = "included".into();
             entry["path"] = path.into();
             entry["sha256"] = sha.clone().into();
             entry["bytes"] = (*bytes).into();
             report.media_included += 1;
         } else {
-            match node.open_blob(&hash).await {
+            match node.open_blob(hash).await {
                 Ok(mut opened) => {
                     sink.begin(&path)?;
                     let mut h = Sha256::new();
@@ -303,7 +327,7 @@ pub async fn export_archive(node: &Node, sink: &mut dyn ArchiveSink, opts: Archi
         }
         media.push(entry);
         if let Some(p) = &prog {
-            if !redacted.contains(&e.event_id) {
+            if !is_redacted {
                 p.media_done.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -319,10 +343,10 @@ pub async fn export_archive(node: &Node, sink: &mut dyn ArchiveSink, opts: Archi
         "events": {
             "file": events_file,
             "encoding": encoding,
-            "count": events.len(),
+            "count": count,
             "sha256": events_sha,
-            "first_recorded_at": events.first().map(|e| e.recorded_at),
-            "last_recorded_at": events.last().map(|e| e.recorded_at),
+            "first_recorded_at": first_at,
+            "last_recorded_at": last_at,
             "order": "recorded_at, then event_id",
             "by_kind": by_kind,
         },

@@ -57,8 +57,8 @@ impl Journal {
         let redacted = self.store.redacted_ids()?;
         let now = now_ms();
         let mut out = Vec::new();
-        for e in self.store.all_events()? {
-            if e.kind != EventKind::Capture || e.blob_hash().is_none() {
+        for e in self.store.events_of_kind("capture")? {
+            if e.blob_hash().is_none() {
                 continue;
             }
             if redacted.contains(&e.event_id) || annotated.contains_key(&e.event_id) {

@@ -82,6 +82,9 @@ pub struct AppState {
     pub exports: exports::Exports,
     /// The slow status slices, each with when it was made (`status_part`).
     pub status_cache: std::sync::Mutex<HashMap<String, (std::time::Instant, serde_json::Value)>>,
+    /// A slice already being computed. Overlapping polls (the header glyph, an open
+    /// status page) wait on this instead of each starting a scan of their own.
+    status_flight: StdMutex<HashMap<String, tokio::sync::watch::Receiver<Option<Result<Option<serde_json::Value>, String>>>>>,
 }
 
 impl AppState {
@@ -95,6 +98,7 @@ impl AppState {
             embedder: None,
             exports: Default::default(),
             status_cache: Default::default(),
+            status_flight: Default::default(),
         }
     }
 
@@ -844,30 +848,92 @@ async fn status(State(state): State<SharedState>) -> Response {
 
 const STATUS_PARTS: [&str; 8] = ["core", "health", "peers", "newest", "timeline", "trash", "media", "storage"];
 
-/// One status slice, from the short-lived cache when fresh, else computed on a blocking thread (so a slow scan holds up nothing else).
-async fn status_slice(state: &SharedState, part: &str) -> Result<Option<serde_json::Value>> {
-    let ttl = match part {
+fn status_ttl(part: &str) -> Duration {
+    match part {
         "timeline" | "trash" | "media" | "storage" | "newest" => Duration::from_secs(15),
         "peers" | "health" => Duration::from_secs(2),
         _ => Duration::ZERO,
+    }
+}
+
+fn drop_cached_status(state: &SharedState, parts: &[&str]) {
+    let mut cache = state.status_cache.lock().unwrap();
+    for part in parts {
+        cache.remove(*part);
+    }
+}
+
+fn cached_status(state: &SharedState, part: &str) -> Option<serde_json::Value> {
+    let ttl = status_ttl(part);
+    if ttl.is_zero() {
+        return None;
+    }
+    let cache = state.status_cache.lock().unwrap();
+    let (at, v) = cache.get(part)?;
+    (at.elapsed() < ttl).then(|| v.clone())
+}
+
+/// One status slice, from the short-lived cache when fresh.
+///
+/// Sync slices run on a blocking thread via `status_part_sync` — not `Handle::block_on`
+/// of the async method, which occupied a blocking-pool thread per poll and, under a
+/// burst, a glibc arena per thread. `peers` and `media` await the endpoint, so they
+/// stay on the runtime. A burst of the same slice shares one computation.
+async fn status_slice(state: &SharedState, part: &str) -> Result<Option<serde_json::Value>> {
+    if let Some(v) = cached_status(state, part) {
+        return Ok(Some(v));
+    }
+    // The lock must not be held across an await (the future has to be Send).
+    enum Flight {
+        Lead(tokio::sync::watch::Sender<Option<Result<Option<serde_json::Value>, String>>>),
+        Follow(tokio::sync::watch::Receiver<Option<Result<Option<serde_json::Value>, String>>>),
+    }
+    let flight = {
+        let mut flights = state.status_flight.lock().unwrap();
+        if let Some(rx) = flights.get(part) {
+            Flight::Follow(rx.clone())
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            flights.insert(part.to_string(), rx);
+            Flight::Lead(tx)
+        }
     };
-    if !ttl.is_zero() {
-        if let Some((at, v)) = state.status_cache.lock().unwrap().get(part) {
-            if at.elapsed() < ttl {
-                return Ok(Some(v.clone()));
+    match flight {
+        Flight::Follow(mut rx) => loop {
+            let ready = rx.borrow().clone();
+            if let Some(ready) = ready {
+                return ready.map_err(|e| anyhow::anyhow!(e));
             }
+            if rx.changed().await.is_err() {
+                anyhow::bail!("status {part} was dropped");
+            }
+        },
+        Flight::Lead(tx) => {
+            let result = compute_status(state, part).await;
+            let shared = match &result {
+                Ok(v) => Ok(v.clone()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            if let (Ok(Some(v)), false) = (&result, status_ttl(part).is_zero()) {
+                state.status_cache.lock().unwrap().insert(part.to_string(), (Instant::now(), v.clone()));
+            }
+            let _ = tx.send(Some(shared));
+            state.status_flight.lock().unwrap().remove(part);
+            result
         }
     }
+}
+
+async fn compute_status(state: &SharedState, part: &str) -> Result<Option<serde_json::Value>> {
     let st = state.clone();
     let p = part.to_string();
-    let handle = tokio::runtime::Handle::current();
-    let result = tokio::task::spawn_blocking(move || handle.block_on(st.node.status_part(&p)))
-        .await
-        .map_err(|e| anyhow::anyhow!("status {part}: {e}"))??;
-    if let (Some(v), false) = (&result, ttl.is_zero()) {
-        state.status_cache.lock().unwrap().insert(part.to_string(), (Instant::now(), v.clone()));
+    match part {
+        // These await the endpoint (live paths, blob store). The sqlite they do is a count, not a log decode.
+        "peers" | "media" => st.node.status_part(&p).await,
+        _ => tokio::task::spawn_blocking(move || st.node.status_part_sync(&p))
+            .await
+            .map_err(|e| anyhow::anyhow!("status {part}: {e}"))?,
     }
-    Ok(result)
 }
 
 /// `GET /api/status/{part}` — one slice of the status (see core `Node::status_part`): `core`, `health`, `peers`, `newest`, `timeline`,
@@ -909,7 +975,11 @@ async fn set_peer_required(
     Json(body): Json<PeerRequiredBody>,
 ) -> Response {
     match state.journal().set_peer_required(&body.endpoint_id, body.required) {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Ok(()) => {
+            // The health light and the peer row are cached for a couple of seconds; a toggle has to show up on the next read.
+            drop_cached_status(&state, &["peers", "health"]);
+            Json(json!({"ok": true})).into_response()
+        }
         Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
     }
 }

@@ -18,6 +18,30 @@ pub struct Store {
     ink_tx: tokio::sync::broadcast::Sender<String>,
 }
 
+/// Infra kinds [`crate::journal::is_housekeeping`] ignores when a peer counts as behind.
+/// The two lists are the same fact; `log_rss` checks they still agree.
+const HOUSEKEEPING_SQL: &str = "NOT (kind = 'infra' AND json_extract(payload, '$.infra_kind') IN \
+     ('peer_endpoint','media_report','blobs_released','blobs_reclaimed','peer_accept','peer_remove'))";
+
+/// `WHERE` body (OR of per-device tails) for events a peer at `peer_heads` does not hold, and its binds.
+fn missing_filter(peer_heads: &Heads) -> (String, Vec<rusqlite::types::Value>) {
+    let mut conds: Vec<String> = Vec::new();
+    let mut params: Vec<rusqlite::types::Value> = Vec::new();
+    for (device, head) in peer_heads {
+        conds.push("(device_id = ? AND seq > ?)".to_string());
+        params.push(rusqlite::types::Value::Text(device.clone()));
+        params.push(rusqlite::types::Value::Integer(*head as i64));
+    }
+    if peer_heads.is_empty() {
+        conds.push("1".to_string());
+    } else {
+        let marks = vec!["?"; peer_heads.len()].join(",");
+        conds.push(format!("device_id NOT IN ({marks})"));
+        params.extend(peer_heads.keys().cloned().map(rusqlite::types::Value::Text));
+    }
+    (conds.join(" OR "), params)
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -233,30 +257,59 @@ impl Store {
     }
 
     /// Events the peer (with the given heads) is missing, ordered per device by seq.
+    ///
+    /// Prefer [`Self::events_missing_page`] or [`Self::count_substantive_missing`] on a
+    /// large log: this materialises every missing event, and a canvas log is most of
+    /// the database.
     pub fn events_missing_from(&self, peer_heads: &Heads) -> Result<Vec<Event>> {
-        let conn = self.conn.lock().unwrap();
-        // Filtered in SQL: only the events past each device's head are read and parsed (this runs per peer for the status page and the
-        // health light, and used to load the whole log every time).
-        let mut conds: Vec<String> = Vec::new();
-        let mut params: Vec<rusqlite::types::Value> = Vec::new();
-        for (device, head) in peer_heads {
-            conds.push("(device_id = ? AND seq > ?)".to_string());
-            params.push(rusqlite::types::Value::Text(device.clone()));
-            params.push(rusqlite::types::Value::Integer(*head as i64));
+        let mut out = Vec::new();
+        let mut after: Option<(String, u64)> = None;
+        loop {
+            let batch = self.events_missing_page(peer_heads, after.as_ref().map(|(d, s)| (d.as_str(), *s)), 256)?;
+            if batch.is_empty() {
+                break;
+            }
+            after = Some((batch.last().unwrap().device_id.clone(), batch.last().unwrap().seq));
+            out.extend(batch);
         }
-        if peer_heads.is_empty() {
-            conds.push("1".to_string());
+        Ok(out)
+    }
+
+    /// One page of [`Self::events_missing_from`], in the same `(device_id, seq)` order,
+    /// strictly after `after` when it is set. `limit` is clamped to 10_000. The caller
+    /// drops the page before asking for the next, so a sync never holds the whole log.
+    pub fn events_missing_page(&self, peer_heads: &Heads, after: Option<(&str, u64)>, limit: u32) -> Result<Vec<Event>> {
+        let limit = limit.clamp(1, 10_000);
+        let (filter, mut params) = missing_filter(peer_heads);
+        let cursor = if let Some((device, seq)) = after {
+            params.push(rusqlite::types::Value::Text(device.to_string()));
+            params.push(rusqlite::types::Value::Text(device.to_string()));
+            params.push(rusqlite::types::Value::Integer(seq as i64));
+            "AND (device_id > ? OR (device_id = ? AND seq > ?))"
         } else {
-            let marks = vec!["?"; peer_heads.len()].join(",");
-            conds.push(format!("device_id NOT IN ({marks})"));
-            params.extend(peer_heads.keys().map(|d| rusqlite::types::Value::Text(d.clone())));
-        }
+            ""
+        };
         let sql = format!(
             "SELECT event_id, device_id, seq, recorded_at, kind, payload, will_enrich, extra
-             FROM events WHERE {} ORDER BY device_id, seq",
-            conds.join(" OR ")
+             FROM events WHERE ({filter}) {cursor} ORDER BY device_id, seq LIMIT {limit}"
         );
-        let mut stmt = conn.prepare(&sql)?;
+        self.collect_events(&sql, &params)
+    }
+
+    /// How many events past `peer_heads` are real journal content. Housekeeping infra
+    /// (where a device can be reached, what media it lacks, releases, accepts) is left
+    /// out — the same set as [`crate::journal::is_housekeeping`].
+    pub fn count_substantive_missing(&self, peer_heads: &Heads) -> Result<u64> {
+        let (filter, params) = missing_filter(peer_heads);
+        let sql = format!("SELECT COUNT(*) FROM events WHERE ({filter}) AND {HOUSEKEEPING_SQL}");
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| r.get(0))?;
+        Ok(n as u64)
+    }
+
+    fn collect_events(&self, sql: &str, params: &[rusqlite::types::Value]) -> Result<Vec<Event>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), row_to_event)?;
         let mut out = Vec::new();
         for row in rows {
@@ -266,6 +319,10 @@ impl Store {
     }
 
     /// All events, ordered by (recorded_at, event_id) — a deterministic timeline.
+    ///
+    /// Decodes every payload, ink included. Callers that run on the always-on peer
+    /// (open, health, export, sync) must not use this; page with
+    /// [`Self::events_in_order_page`] or ask SQL for the rows they actually need.
     pub fn all_events(&self) -> Result<Vec<Event>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -278,6 +335,109 @@ impl Store {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Up to `limit` events in `(recorded_at, event_id)` order, strictly after `after`.
+    /// The lock is not held after this returns, so a caller can write the page out
+    /// before asking for the next one.
+    pub fn events_in_order_page(&self, after: Option<(i64, &str)>, limit: u32) -> Result<Vec<Event>> {
+        let limit = limit.clamp(1, 10_000);
+        let (cursor, params) = if let Some((at, id)) = after {
+            (
+                "WHERE recorded_at > ? OR (recorded_at = ? AND event_id > ?)",
+                vec![
+                    rusqlite::types::Value::Integer(at),
+                    rusqlite::types::Value::Integer(at),
+                    rusqlite::types::Value::Text(id.to_string()),
+                ],
+            )
+        } else {
+            ("", Vec::new())
+        };
+        let sql = format!(
+            "SELECT event_id, device_id, seq, recorded_at, kind, payload, will_enrich, extra
+             FROM events {cursor} ORDER BY recorded_at, event_id LIMIT {limit}"
+        );
+        self.collect_events(&sql, &params)
+    }
+
+    /// Annotation events whose target is `target`, newest first.
+    pub fn annotation_events(&self, target: &str) -> Result<Vec<Event>> {
+        self.collect_events(
+            "SELECT event_id, device_id, seq, recorded_at, kind, payload, will_enrich, extra
+             FROM events WHERE kind = 'annotation' AND json_extract(payload, '$.target') = ?1
+             ORDER BY recorded_at DESC, event_id DESC",
+            &[rusqlite::types::Value::Text(target.to_string())],
+        )
+    }
+
+    /// Device that wrote the earliest event, if the log is not empty.
+    pub fn earliest_device_id(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let id = conn
+            .query_row("SELECT device_id FROM events ORDER BY recorded_at, event_id LIMIT 1", [], |r| r.get(0))
+            .optional()?;
+        Ok(id)
+    }
+
+    /// Events authored by anyone but `device`.
+    pub fn count_events_except_device(&self, device: &str) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE device_id != ?1", [device], |r| r.get(0))?;
+        Ok(n as u64)
+    }
+
+    /// The earliest media capture from another device that carries a wrapped content key.
+    pub fn first_foreign_media(&self, not_device: &str) -> Result<Option<Event>> {
+        let rows = self.collect_events(
+            "SELECT event_id, device_id, seq, recorded_at, kind, payload, will_enrich, extra
+             FROM events WHERE kind = 'capture' AND device_id != ?1 AND json_extract(payload, '$.crypto') IS NOT NULL
+             ORDER BY recorded_at, event_id LIMIT 1",
+            &[rusqlite::types::Value::Text(not_device.to_string())],
+        )?;
+        Ok(rows.into_iter().next())
+    }
+
+    /// Visible captures: how many, and the oldest / newest `recorded_at` (`None` when there are none).
+    pub fn capture_timeline(&self) -> Result<(u64, Option<i64>, Option<i64>)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*), MIN(recorded_at), MAX(recorded_at) FROM events
+             WHERE kind = 'capture'
+               AND event_id NOT IN (SELECT json_extract(payload, '$.target') FROM events WHERE kind = 'redact')",
+            [],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(Into::into)
+    }
+
+    /// Redacted captures. The trash page lists them; the status light only needs the count.
+    pub fn redacted_capture_count(&self) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'capture'
+               AND event_id IN (SELECT json_extract(payload, '$.target') FROM events WHERE kind = 'redact')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    }
+
+    /// Highest seq, per device, of a capture that references a blob.
+    pub fn media_capture_heads(&self) -> Result<Heads> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT device_id, MAX(seq) FROM events
+             WHERE kind = 'capture' AND json_extract(payload, '$.hash') IS NOT NULL
+             GROUP BY device_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
+        let mut heads = Heads::new();
+        for row in rows {
+            let (d, s) = row?;
+            heads.insert(d, s);
+        }
+        Ok(heads)
     }
 
     /// Tell subscribers which month a freshly stored ink op belongs to (no-op for every other event).
@@ -365,17 +525,23 @@ impl Store {
 
     /// Every event of one kind, oldest first.
     pub fn events_of_kind(&self, kind: &str) -> Result<Vec<Event>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT event_id, device_id, seq, recorded_at, kind, payload, will_enrich, extra
-             FROM events WHERE kind = ?1 ORDER BY recorded_at, event_id",
-        )?;
-        let rows = stmt.query_map([kind], row_to_event)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        self.events_of_kinds(&[kind])
+    }
+
+    /// Every event whose kind is one of `kinds`, oldest first. Ink is the bulk of a
+    /// canvas journal; callers that want captures and annotations ask for those kinds
+    /// and leave the strokes in the database.
+    pub fn events_of_kinds(&self, kinds: &[&str]) -> Result<Vec<Event>> {
+        if kinds.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let marks = vec!["?"; kinds.len()].join(",");
+        let sql = format!(
+            "SELECT event_id, device_id, seq, recorded_at, kind, payload, will_enrich, extra
+             FROM events WHERE kind IN ({marks}) ORDER BY recorded_at, event_id"
+        );
+        let params: Vec<rusqlite::types::Value> = kinds.iter().map(|k| rusqlite::types::Value::Text((*k).to_string())).collect();
+        self.collect_events(&sql, &params)
     }
 
     /// Every infra event of one `infra_kind`, oldest first. Narrower than `events_of_kind("infra")`: the legacy canvas ops are
@@ -502,22 +668,19 @@ impl Store {
         Ok(out)
     }
 
-    /// Blob hashes referenced by any event.
+    /// Blob hashes referenced by any capture, in timeline order. The hash is a field
+    /// of the payload; the payload itself stays in the database.
     pub fn referenced_blob_hashes(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT payload FROM events WHERE kind = 'capture' ORDER BY recorded_at",
+            "SELECT json_extract(payload, '$.hash') FROM events
+             WHERE kind = 'capture' AND json_extract(payload, '$.hash') IS NOT NULL
+             ORDER BY recorded_at, event_id",
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
-            let payload: Payload = serde_json::from_str(&row?)?;
-            if let Payload::Photo { hash, .. }
-            | Payload::Audio { hash, .. }
-            | Payload::Video { hash, .. } = payload
-            {
-                out.push(hash);
-            }
+            out.push(row?);
         }
         Ok(out)
     }

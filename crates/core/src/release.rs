@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use serde_json::json;
 
-use crate::event::{AudioKind, EventKind, Payload};
+use crate::event::{AudioKind, Payload};
 use crate::journal::Journal;
 
 pub const BLOBS_RELEASED: &str = "blobs_released";
@@ -140,9 +140,9 @@ impl Journal {
     pub fn voice_blob_hashes_between(&self, from_ms: i64, to_ms: i64) -> Result<Vec<String>> {
         let mut events: Vec<_> = self
             .store
-            .all_events()?
+            .events_of_kind("capture")?
             .into_iter()
-            .filter(|e| e.kind == EventKind::Capture && e.recorded_at >= from_ms && e.recorded_at <= to_ms)
+            .filter(|e| e.recorded_at >= from_ms && e.recorded_at <= to_ms)
             .collect();
         events.sort_by(|a, b| (a.recorded_at, &a.event_id).cmp(&(b.recorded_at, &b.event_id)));
         let mut seen = HashSet::new();

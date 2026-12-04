@@ -278,7 +278,9 @@ impl Journal {
         if *policy == RetentionPolicy::KEEP_EVERYTHING {
             return Ok(Vec::new());
         }
-        let events = self.store.all_events()?;
+        // Captures, annotations and redactions decide eviction. Ink is the rest of the
+        // log and has no say; loading it here is what pinned the server's heap.
+        let events = self.store.events_of_kinds(&["capture", "annotation", "redact"])?;
 
         // Winning annotation per target (same rule as `Journal::annotations`),
         // but we need the event, for its local receipt time.
