@@ -581,6 +581,15 @@ impl JournalTicket {
     pub fn addr(&self) -> Result<EndpointAddr> {
         self.addr.to_addr()
     }
+
+    /// How the inviting device was reachable when it made this invite: `(on its local network, through a relay)`. A joining device
+    /// starts from the same channels, and can change them.
+    pub fn channels(&self) -> Result<(bool, bool)> {
+        let addr = self.addr()?;
+        let lan = addr.ip_addrs().next().is_some();
+        let relay = addr.relay_urls().next().is_some();
+        Ok((lan, relay))
+    }
 }
 
 const TICKET_PREFIX: &str = "memorious";
@@ -1084,7 +1093,7 @@ impl Node {
         ticket: &str,
         password: &str,
     ) -> Result<(Self, SyncReport)> {
-        let (node, report, _) = Self::pair_from_ticket_inner(root, ticket, password, true, false).await?;
+        let (node, report, _) = Self::pair_from_ticket_inner(root, ticket, password, true, false, None).await?;
         Ok((node, report))
     }
 
@@ -1099,7 +1108,19 @@ impl Node {
         password: &str,
         password_is_a_guess: bool,
     ) -> Result<(Self, SyncReport, String)> {
-        Self::pair_from_ticket_inner(root, ticket, password, password_is_a_guess, true).await
+        Self::pair_from_ticket_inner(root, ticket, password, password_is_a_guess, true, None).await
+    }
+
+    /// [`Self::pair_from_ticket_prompting`] with the network settings this device joins with. The node starts with them, so the join
+    /// itself (the knock, the first sync) only uses the channels chosen: local network, internet relays, or both.
+    pub async fn pair_from_ticket_prompting_with(
+        root: &Path,
+        ticket: &str,
+        password: &str,
+        password_is_a_guess: bool,
+        net: NetConfig,
+    ) -> Result<(Self, SyncReport, String)> {
+        Self::pair_from_ticket_inner(root, ticket, password, password_is_a_guess, true, Some(net)).await
     }
 
     /// `prompt` false: a master password that does not decrypt the journal fails the join (CLI, scripts, tests).
@@ -1109,6 +1130,7 @@ impl Node {
         password: &str,
         password_is_a_guess: bool,
         prompt: bool,
+        net: Option<NetConfig>,
     ) -> Result<(Self, SyncReport, String)> {
         let ticket = JournalTicket::decode(ticket)?;
         let peer_addr = ticket.addr()?;
@@ -1122,6 +1144,9 @@ impl Node {
         loop {
             let journal = Journal::init_with_secret(root, ticket.secret, &password)?;
             journal.set_door(ticket.door)?;
+            if let Some(cfg) = &net {
+                journal.set_net_config(cfg)?; // before the node starts: the join must not touch a channel that was not chosen
+            }
             // From here on a failure must not leave the half-made journal behind: `init_with_secret` refuses to run over an
             // existing db.sqlite, so a peer that was unreachable (or a mistyped password) would otherwise turn every retry
             // into "journal already exists" and, on next launch, into an empty journal that asks to be unlocked.
@@ -1287,7 +1312,7 @@ impl Node {
         password_is_a_guess: bool,
         prompt: bool,
     ) -> Result<(Self, SyncReport, String)> {
-        let (node, mut report, used) = Self::pair_from_ticket_inner(root, ticket, password, password_is_a_guess, prompt).await?;
+        let (node, mut report, used) = Self::pair_from_ticket_inner(root, ticket, password, password_is_a_guess, prompt, None).await?;
         let peer_addr = JournalTicket::decode(ticket)?.addr()?;
         report.blobs_fetched = fetch_missing_blobs(
             &node.ep(),

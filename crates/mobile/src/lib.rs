@@ -180,11 +180,19 @@ pub fn cancel_join() {
 /// and proves the password, but defers media to the next `sync_now` — the app
 /// runs that in the background so joining isn't blocked by the media fetch.
 #[uniffi::export]
-pub fn join_ticket(dir: String, ticket: String, password: String) -> Result<Arc<MobileJournal>> {
+pub fn join_ticket(dir: String, ticket: String, password: String, lan: bool, internet: bool) -> Result<Arc<MobileJournal>> {
+    use memorious_core::node::NetConfig;
+    // The channels this device joins over. The node starts with them, so the join itself stays on them.
+    let net = match (lan, internet) {
+        (true, true) => NetConfig::default(),
+        (true, false) => NetConfig::lan_only(),
+        (false, true) => NetConfig { local_discovery: false, ..NetConfig::default() },
+        (false, false) => return Err(JournalError::Failure { msg: "pick at least one way to connect: the local network or the internet".into() }),
+    };
     // a master password that does not decrypt the journal waits for the right one (`join_progress` says "needs_passcode",
     // `provide_join_passcode` answers) instead of failing after the other device has already accepted
     let (node, _report, _used) =
-        rt().block_on(Node::pair_from_ticket_prompting(&PathBuf::from(dir), &ticket, &password, true))?;
+        rt().block_on(Node::pair_from_ticket_prompting_with(&PathBuf::from(dir), &ticket, &password, true, net))?;
     node.journal().ensure_device_name(DEFAULT_DEVICE_NAME)?;
     node.journal().ensure_peer_join()?;
     node.journal().ensure_version_seen()?;
@@ -196,6 +204,22 @@ pub fn join_ticket(dir: String, ticket: String, password: String) -> Result<Arc<
     Ok(Arc::new(MobileJournal {
         node: Arc::new(node),
     }))
+}
+
+/// What an invite says about how the inviting device can be reached: its local network, and/or a relay. The join screen starts its
+/// channel switches from this.
+#[derive(uniffi::Record)]
+pub struct InviteChannels {
+    pub lan: bool,
+    pub internet: bool,
+}
+
+/// Read the channels out of an invite; None when the text is not (yet) a valid invite.
+#[uniffi::export]
+pub fn invite_channels(ticket: String) -> Option<InviteChannels> {
+    let t = JournalTicket::decode(ticket.trim()).ok()?;
+    let (lan, internet) = t.channels().ok()?;
+    Some(InviteChannels { lan, internet })
 }
 
 impl MobileJournal {
@@ -774,7 +798,7 @@ mod tests {
 
         // Second device joins by ticket and converges.
         let d2 = dir.path().join("j2").to_string_lossy().to_string();
-        let j2 = join_ticket(d2, ticket, "pw".into()).unwrap();
+        let j2 = join_ticket(d2, ticket, "pw".into(), true, true).unwrap();
         let feed2: serde_json::Value = serde_json::from_str(&j2.feed(None, 50).unwrap()).unwrap();
         assert_eq!(feed2["entries"], feed["entries"]);
         // and sync_now uses the remembered ticket
@@ -897,5 +921,31 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("memorious-archive/events.jsonl"));
         assert!(text.contains("memorious-archive/manifest.json"));
+    }
+
+    #[test]
+    fn a_join_takes_the_channels_it_is_given_and_an_invite_says_which_the_inviter_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a").to_string_lossy().to_string();
+        // the inviter is on the local network only: its invite says so
+        let ja = init_fresh(a, "pw".into(), true).unwrap();
+        ja.set_net_level("lan".into()).unwrap();
+        ja.close();
+        drop(ja);
+        let ja = open_journal(dir.path().join("a").to_string_lossy().to_string(), "pw".into()).unwrap();
+        let ticket = ja.my_ticket().unwrap();
+        let ch = invite_channels(ticket.clone()).expect("a valid invite");
+        assert!(ch.lan, "it carries local addresses");
+        assert!(!ch.internet, "a LAN-only inviter's invite has no relay");
+        assert!(invite_channels("not an invite".into()).is_none());
+
+        // joining with neither channel is refused; with the local network only, the journal is local-network only
+        let b = dir.path().join("b").to_string_lossy().to_string();
+        assert!(join_ticket(b.clone(), ticket.clone(), "pw".into(), false, false).is_err());
+        let jb = join_ticket(b, ticket, "pw".into(), true, false).unwrap();
+        assert_eq!(jb.net_level(), "lan");
+        let cfg: serde_json::Value = serde_json::from_str(&jb.net_config_json().unwrap()).unwrap();
+        assert_eq!(cfg["relay_mode"], "disabled");
+        assert_eq!(cfg["public_lookup"], false);
     }
 }
