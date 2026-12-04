@@ -413,6 +413,23 @@ pub struct NetConfig {
     /// without a relay or the internet.
     #[serde(default = "yes")]
     pub local_discovery: bool,
+    /// With relays in use (`relay_mode` not "disabled"): carry connections through Memorious's relay ([`MEMORIOUS_RELAY`]).
+    #[serde(default = "yes")]
+    pub use_memorious: bool,
+    /// ...through n0's (iroh's) public relays.
+    #[serde(default = "yes")]
+    pub use_n0: bool,
+    /// ...through relays the owner added, each of which can be switched off without being removed.
+    #[serde(default)]
+    pub custom_relays: Vec<CustomRelay>,
+}
+
+/// A relay the owner added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomRelay {
+    pub url: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
 }
 
 fn yes() -> bool {
@@ -426,20 +443,65 @@ impl Default for NetConfig {
             relay_urls: Vec::new(),
             public_lookup: true,
             local_discovery: true,
+            use_memorious: true,
+            use_n0: true,
+            custom_relays: Vec::new(),
         }
     }
 }
 
 impl NetConfig {
+    /// The relay choice in its current form. Older stored configs said it with `relay_mode` alone ("n0" = iroh's only, "custom" =
+    /// `relay_urls` only); this turns those into the switches, so everything after sees one shape.
+    pub fn normalized(mut self) -> Self {
+        match self.relay_mode.as_str() {
+            "n0" => {
+                self.use_memorious = false;
+                self.use_n0 = true;
+                self.relay_mode = "default".into();
+            }
+            "custom" => {
+                self.use_memorious = false;
+                self.use_n0 = false;
+                for u in std::mem::take(&mut self.relay_urls) {
+                    if !self.custom_relays.iter().any(|c| c.url == u) {
+                        self.custom_relays.push(CustomRelay { url: u, enabled: true });
+                    }
+                }
+                self.relay_mode = "default".into();
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Every relay URL this config would use, for showing and for binding: Memorious's, then n0's, then the owner's enabled ones.
+    pub fn relay_urls_in_use(&self) -> Vec<String> {
+        if self.relay_mode == "disabled" {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.use_memorious {
+            out.push(MEMORIOUS_RELAY.to_string());
+        }
+        if self.use_n0 {
+            for relay in iroh::endpoint::default_relay_mode().relay_map().relays::<Vec<_>>() {
+                out.push(relay.url.to_string());
+            }
+        }
+        out.extend(self.custom_relays.iter().filter(|c| c.enabled).map(|c| c.url.clone()));
+        out
+    }
+
     /// Nothing leaves this device: no relay, no public address lookup, no local discovery. The node still runs (it owns the journal
     /// and the blob store); it just makes no connection of its own.
     pub fn offline() -> Self {
-        Self { relay_mode: "disabled".into(), relay_urls: Vec::new(), public_lookup: false, local_discovery: false }
+        Self { relay_mode: "disabled".into(), public_lookup: false, local_discovery: false, ..Self::default() }
     }
 
     /// Devices on the same local network only: direct connections and local discovery, no relay and no address lookup.
     pub fn lan_only() -> Self {
-        Self { relay_mode: "disabled".into(), relay_urls: Vec::new(), public_lookup: false, local_discovery: true }
+        Self { relay_mode: "disabled".into(), public_lookup: false, local_discovery: true, ..Self::default() }
     }
 
     /// True when this config can never reach another device by itself (the shape `offline()` makes).
@@ -462,25 +524,23 @@ impl Journal {
             .meta_get(NET_CONFIG_KEY)
             .ok()
             .flatten()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice::<NetConfig>(&bytes).ok())
+            .map(NetConfig::normalized)
             .unwrap_or_default()
     }
 
     /// Validate and store the network configuration. Applied on next spawn.
     pub fn set_net_config(&self, cfg: &NetConfig) -> Result<()> {
+        let cfg = &cfg.clone().normalized();
         match cfg.relay_mode.as_str() {
-            "default" | "n0" | "disabled" => {}
-            "custom" => {
-                if cfg.relay_urls.is_empty() {
-                    bail!("custom relay mode needs at least one relay url");
-                }
-                for url in &cfg.relay_urls {
-                    let _: iroh::RelayUrl = url
-                        .parse()
-                        .with_context(|| format!("bad relay url: {url}"))?;
-                }
-            }
-            other => bail!("unknown relay mode: {other} (default/n0/custom/disabled)"),
+            "default" | "disabled" => {}
+            other => bail!("unknown relay mode: {other} (default/disabled)"),
+        }
+        for c in &cfg.custom_relays {
+            let _: iroh::RelayUrl = c.url.parse().with_context(|| format!("bad relay url: {}", c.url))?;
+        }
+        if cfg.relay_mode != "disabled" && cfg.relay_urls_in_use().is_empty() {
+            bail!("turn on at least one relay");
         }
         self.store
             .meta_set(NET_CONFIG_KEY, &serde_json::to_vec(cfg)?)
@@ -900,16 +960,27 @@ fn remember_ports(journal: &Journal, endpoint: &Endpoint) {
 /// turned off).
 async fn bind_endpoint(journal: &Journal, secret_key: SecretKey) -> Result<(Endpoint, connect::Resolvers)> {
     let cfg = journal.net_config();
-    let relay_mode = match cfg.relay_mode.as_str() {
-        "disabled" => iroh::RelayMode::Disabled,
-        "custom" => iroh::RelayMode::custom(
-            cfg.relay_urls
-                .iter()
-                .map(|u| u.parse().with_context(|| format!("bad relay url: {u}")))
-                .collect::<Result<Vec<_>>>()?,
-        ),
-        "n0" => iroh::endpoint::default_relay_mode(),
-        _ => iroh::RelayMode::Custom(default_relay_map()?),
+    let relay_mode = if cfg.relay_mode == "disabled" {
+        iroh::RelayMode::Disabled
+    } else {
+        let map = iroh::RelayMap::empty();
+        if cfg.use_n0 {
+            for relay in iroh::endpoint::default_relay_mode().relay_map().relays::<Vec<_>>() {
+                map.insert(relay.url.clone(), relay);
+            }
+        }
+        let mut own = Vec::new();
+        if cfg.use_memorious {
+            own.push(MEMORIOUS_RELAY.to_string());
+        }
+        own.extend(cfg.custom_relays.iter().filter(|c| c.enabled).map(|c| c.url.clone()));
+        for u in own {
+            let url: iroh::RelayUrl = u.parse().with_context(|| format!("bad relay url: {u}"))?;
+            for (url, relay) in iroh::RelayMap::from_iter([url]).relays::<Vec<_>>().into_iter().map(|r| (r.url.clone(), r)) {
+                map.insert(url, relay);
+            }
+        }
+        iroh::RelayMode::Custom(map)
     };
     // The endpoint is bound twice at most: first on the UDP ports it had last time (an invite carries them, so a port that moved on every
     // start made every earlier invite point at nothing), then, if one of those is taken, on fresh ones.
@@ -3028,32 +3099,50 @@ mod tests {
             relay_mode: "custom".into(),
             relay_urls: vec!["not a url".into()],
             public_lookup: true,
-            local_discovery: true,
-        };
+            local_discovery: true, ..Default::default() };
         assert!(j.set_net_config(&bad).is_err());
         let empty_custom = NetConfig {
             relay_mode: "custom".into(),
             relay_urls: vec![],
             public_lookup: true,
-            local_discovery: true,
-        };
+            local_discovery: true, ..Default::default() };
         assert!(j.set_net_config(&empty_custom).is_err());
         let unknown_mode = NetConfig {
             relay_mode: "turbo".into(),
             relay_urls: vec![],
             public_lookup: true,
-            local_discovery: true,
-        };
+            local_discovery: true, ..Default::default() };
         assert!(j.set_net_config(&unknown_mode).is_err());
 
-        let good = NetConfig {
+        // Older "custom" configs read back as the switches they mean.
+        let old_custom = NetConfig {
             relay_mode: "custom".into(),
             relay_urls: vec!["https://relay.example.com".into()],
             public_lookup: false,
             local_discovery: false,
+            ..Default::default()
         };
-        j.set_net_config(&good).unwrap();
-        assert_eq!(j.net_config(), good);
+        j.set_net_config(&old_custom).unwrap();
+        let read = j.net_config();
+        assert_eq!(read.relay_mode, "default");
+        assert!(!read.use_memorious && !read.use_n0);
+        assert_eq!(read.custom_relays, vec![CustomRelay { url: "https://relay.example.com".into(), enabled: true }]);
+        assert_eq!(read.relay_urls_in_use(), vec!["https://relay.example.com".to_string()]);
+
+        // The switches: Memorious and iroh each on or off, several of the owner's, each on or off, and at least one must be on.
+        let mixed = NetConfig {
+            use_n0: false,
+            custom_relays: vec![
+                CustomRelay { url: "https://a.example.com".into(), enabled: true },
+                CustomRelay { url: "https://b.example.com".into(), enabled: false },
+            ],
+            ..Default::default()
+        };
+        j.set_net_config(&mixed).unwrap();
+        assert_eq!(j.net_config(), mixed);
+        assert_eq!(j.net_config().relay_urls_in_use(), vec![MEMORIOUS_RELAY.to_string(), "https://a.example.com".to_string()]);
+        let none = NetConfig { use_memorious: false, use_n0: false, ..Default::default() };
+        assert!(j.set_net_config(&none).is_err(), "no relay on is refused");
     }
 
     #[test]
@@ -3132,8 +3221,7 @@ mod tests {
                 relay_mode: "disabled".into(),
                 relay_urls: vec![],
                 public_lookup: false,
-                local_discovery: false,
-            })
+                local_discovery: false, ..Default::default() })
             .unwrap();
         Node::spawn_with_gc_interval(journal, Duration::from_secs(3600))
             .await

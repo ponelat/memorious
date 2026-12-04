@@ -143,8 +143,7 @@ async fn reachable_through_the_custom_relay_alone() {
         relay_mode: "custom".into(),
         relay_urls: vec![relay],
         public_lookup: false,
-        local_discovery: false,
-    })
+        local_discovery: false, ..Default::default() })
     .unwrap();
     let n = Node::spawn(j).await.unwrap();
     let ticket = n.mint_agent_ticket("relay-only").await.unwrap();

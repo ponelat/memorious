@@ -6,7 +6,7 @@ use serde_json::json;
 use tempfile::tempdir;
 
 fn offline(j: &Journal) {
-    j.set_net_config(&NetConfig { relay_mode: "disabled".into(), relay_urls: vec![], public_lookup: false, local_discovery: false }).unwrap();
+    j.set_net_config(&NetConfig { relay_mode: "disabled".into(), relay_urls: vec![], public_lookup: false, local_discovery: false, ..Default::default() }).unwrap();
 }
 
 #[tokio::test]

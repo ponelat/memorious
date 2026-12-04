@@ -933,7 +933,8 @@ mod tests {
         // fine-grained relay settings: iroh's relays only, no address lookup, still the internet rung
         j.set_net_config(r#"{"relay_mode":"n0","relay_urls":[],"public_lookup":false,"local_discovery":true}"#.into()).unwrap();
         assert_eq!(j.net_level(), "internet");
-        assert!(j.net_config_json().unwrap().contains("\"n0\""));
+        let read = j.net_config_json().unwrap();
+        assert!(read.contains("\"use_memorious\":false") && read.contains("\"use_n0\":true"), "{read}");
         assert!(j.set_net_level("sideways".into()).is_err());
         j.set_net_level("off".into()).unwrap();
         assert!(!j.network_on());

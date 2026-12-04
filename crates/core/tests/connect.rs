@@ -5,7 +5,7 @@ use memorious_core::Journal;
 use tempfile::tempdir;
 
 fn offline(j: &Journal) {
-    j.set_net_config(&NetConfig { relay_mode: "disabled".into(), relay_urls: vec![], public_lookup: false, local_discovery: false }).unwrap();
+    j.set_net_config(&NetConfig { relay_mode: "disabled".into(), relay_urls: vec![], public_lookup: false, local_discovery: false, ..Default::default() }).unwrap();
 }
 
 #[tokio::test]
@@ -86,9 +86,11 @@ fn the_default_relays_are_ours_first_then_all_of_n0s() {
 async fn n0_only_is_a_mode_and_validates() {
     let dir = tempdir().unwrap();
     let j = Journal::init(&dir.path().join("j"), "pw").unwrap();
-    let cfg = NetConfig { relay_mode: "n0".into(), relay_urls: vec![], public_lookup: true, local_discovery: true };
+    let cfg = NetConfig { relay_mode: "n0".into(), relay_urls: vec![], public_lookup: true, local_discovery: true, ..Default::default() };
     j.set_net_config(&cfg).unwrap();
-    assert_eq!(j.net_config().relay_mode, "n0");
+    let read = j.net_config();
+    assert!(!read.use_memorious && read.use_n0, "an old n0-only config reads as: iroh on, Memorious off");
+    assert!(read.relay_urls_in_use().iter().all(|u| !u.contains("memorious.app")));
     assert_eq!(NetConfig::default().relay_mode, "default");
 }
 
@@ -143,7 +145,7 @@ async fn two_nodes_find_each_other_by_dns_sd() {
     let ja = Journal::init(&dir.path().join("a"), "pw").unwrap();
     let jb = Journal::init_with_secret(&dir.path().join("b"), ja.secret(), "pw").unwrap();
     for j in [&ja, &jb] {
-        j.set_net_config(&NetConfig { relay_mode: "disabled".into(), relay_urls: vec![], public_lookup: false, local_discovery: true }).unwrap();
+        j.set_net_config(&NetConfig { relay_mode: "disabled".into(), relay_urls: vec![], public_lookup: false, local_discovery: true, ..Default::default() }).unwrap();
     }
     let (a, b) = (Node::spawn(ja).await.unwrap(), Node::spawn(jb).await.unwrap());
     let (a_id, b_id) = (a.endpoint_id().to_string(), b.endpoint_id().to_string());

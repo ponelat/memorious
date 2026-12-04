@@ -460,8 +460,7 @@ async fn relays_disabled_peers_still_sync_on_lan() {
         relay_mode: "disabled".into(),
         relay_urls: vec![],
         public_lookup: false,
-        local_discovery: false,
-    };
+        local_discovery: false, ..Default::default() };
     ja.set_net_config(&cfg).unwrap();
     jb.set_net_config(&cfg).unwrap();
     assert_eq!(ja.net_config(), cfg);
