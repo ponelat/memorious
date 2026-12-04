@@ -552,6 +552,18 @@ impl MobileJournal {
         self.node.journal().knocks(memorious_core::store::now_ms()).map(|k| k.len() as u32).unwrap_or(0)
     }
 
+    /// Seal bytes that stay on this device (the canvas ink cache) under a key derived from the master password. `context` names what
+    /// they are (the file) and is bound to them.
+    pub fn cache_seal(&self, context: String, data: Vec<u8>) -> Result<Vec<u8>> {
+        Ok(self.node.journal().seal_local(&context, &data)?)
+    }
+
+    /// Open what `cache_seal` sealed. None = treat it as missing (another password, a changed file, or not ours): a cache is only a
+    /// copy, so a miss just means reading again from the journal.
+    pub fn cache_open(&self, context: String, data: Vec<u8>) -> Option<Vec<u8>> {
+        self.node.journal().open_local(&context, &data).ok()
+    }
+
     /// Where this journal's sync reaches: "off" (nothing connects), "lan" (the local network only) or "internet" (relays and/or the
     /// public address lookup, as well as the local network).
     pub fn net_level(&self) -> String {
@@ -954,5 +966,17 @@ mod tests {
         let cfg: serde_json::Value = serde_json::from_str(&jb.net_config_json().unwrap()).unwrap();
         assert_eq!(cfg["relay_mode"], "disabled");
         assert_eq!(cfg["public_lookup"], false);
+    }
+
+    #[test]
+    fn the_cache_is_sealed_through_the_ffi_and_a_miss_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("j").to_string_lossy().to_string();
+        let j = init_fresh(d, "pw".into(), false).unwrap();
+        let sealed = j.cache_seal("canvas-ops-2026-W49".into(), b"ink".to_vec()).unwrap();
+        assert!(!String::from_utf8_lossy(&sealed).contains("ink"));
+        assert_eq!(j.cache_open("canvas-ops-2026-W49".into(), sealed.clone()), Some(b"ink".to_vec()));
+        assert_eq!(j.cache_open("canvas-ops-2026-W48".into(), sealed), None);
+        assert_eq!(j.cache_open("canvas-ops-2026-W49".into(), b"plain old json".to_vec()), None);
     }
 }

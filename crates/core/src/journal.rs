@@ -311,6 +311,16 @@ impl Journal {
         self.root.join("blobs")
     }
 
+    /// Seal bytes that stay on this device under a key derived from the master password (see `KeySet::local_seal`).
+    pub fn seal_local(&self, context: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
+        self.keys.read().unwrap().local_seal(context, plaintext)
+    }
+
+    /// Open what [`Self::seal_local`] sealed; an error means "treat it as missing" (another password, changed, or not ours).
+    pub fn open_local(&self, context: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+        self.keys.read().unwrap().local_open(context, sealed)
+    }
+
     pub fn device_id(&self) -> &str {
         &self.device_id
     }

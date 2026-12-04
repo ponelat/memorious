@@ -25,6 +25,9 @@ const WRAP_NONCE_LEN: usize = 24;
 const SALT_CONTEXT: &str = "memorious kdf salt v1";
 const DB_KEY_CONTEXT: &str = "memorious db key v1";
 const WRAP_KEY_CONTEXT: &str = "memorious wrap key v1";
+const LOCAL_KEY_CONTEXT: &str = "memorious local cache key v1";
+/// First byte of a sealed local file: the format, so it can change.
+const LOCAL_FORMAT: u8 = 1;
 
 /// Argon2id parameters, recorded per journal in keys.json for future agility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -126,6 +129,41 @@ impl KeySet {
             .try_into()
             .map_err(|_| anyhow::anyhow!("blob crypto: nonce base has wrong length"))?;
         Ok((ck, nonce_base))
+    }
+}
+
+impl KeySet {
+    /// Seal bytes that stay on this device (a cache of what the journal holds, say) under a key derived from the master password, so
+    /// nothing Memorious keeps on disk is readable without it. `context` names what the bytes are (a file name, say) and is
+    /// authenticated with them: a file cannot be swapped for another and still open. Format: `1 | nonce (24) | ciphertext + tag`.
+    pub fn local_seal(&self, context: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let key = zeroize::Zeroizing::new(blake3::derive_key(LOCAL_KEY_CONTEXT, &self.kwk));
+        let cipher = XChaCha20Poly1305::new((&*key).into());
+        let mut nonce = [0u8; WRAP_NONCE_LEN];
+        rand::rngs::OsRng.try_fill_bytes(&mut nonce)?;
+        let ct = cipher
+            .encrypt(XNonce::from_slice(&nonce), chacha20poly1305::aead::Payload { msg: plaintext, aad: context.as_bytes() })
+            .map_err(|_| anyhow::anyhow!("seal local data"))?;
+        let mut out = Vec::with_capacity(1 + WRAP_NONCE_LEN + ct.len());
+        out.push(LOCAL_FORMAT);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Open what [`Self::local_seal`] made. Fails for another password, another context, a changed byte or an unknown format.
+    pub fn local_open(&self, context: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+        if sealed.len() < 1 + WRAP_NONCE_LEN + TAG_LEN || sealed[0] != LOCAL_FORMAT {
+            bail!("not a sealed local file");
+        }
+        let key = zeroize::Zeroizing::new(blake3::derive_key(LOCAL_KEY_CONTEXT, &self.kwk));
+        let cipher = XChaCha20Poly1305::new((&*key).into());
+        cipher
+            .decrypt(
+                XNonce::from_slice(&sealed[1..1 + WRAP_NONCE_LEN]),
+                chacha20poly1305::aead::Payload { msg: &sealed[1 + WRAP_NONCE_LEN..], aad: context.as_bytes() },
+            )
+            .map_err(|_| anyhow::anyhow!("local data won't open — another password, or it changed"))
     }
 }
 
@@ -436,5 +474,35 @@ mod tests {
         let a = keys.wrap(&sealed.ck, &sealed.nonce_base).unwrap();
         let b = keys.wrap(&sealed.ck, &sealed.nonce_base).unwrap();
         assert_ne!(a.ck, b.ck, "fresh wrap nonce every time");
+    }
+
+    #[test]
+    fn local_data_is_sealed_under_the_master_password_and_bound_to_what_it_is() {
+        let salt = salt_from_secret(&[9u8; SECRET_LEN]);
+        let keys = KeySet::derive("hunter2", &salt, &tiny_params()).unwrap();
+        let plain = br#"{"ops":["a stroke"],"cursor":7}"#.to_vec();
+
+        let sealed = keys.local_seal("canvas-ops-2026-W49", &plain).unwrap();
+        assert_ne!(&sealed[25..], plain.as_slice(), "the bytes on disk are not the plaintext");
+        assert!(!String::from_utf8_lossy(&sealed).contains("stroke"));
+        assert_eq!(keys.local_open("canvas-ops-2026-W49", &sealed).unwrap(), plain);
+
+        // a fresh nonce every time
+        assert_ne!(sealed, keys.local_seal("canvas-ops-2026-W49", &plain).unwrap());
+        // another file's name: refused (a sealed file cannot be swapped for another)
+        assert!(keys.local_open("canvas-ops-2026-W48", &sealed).is_err());
+        // another master password: refused
+        let other = KeySet::derive("hunter3", &salt, &tiny_params()).unwrap();
+        assert!(other.local_open("canvas-ops-2026-W49", &sealed).is_err());
+        // a changed byte, a truncated file, an unknown format: refused
+        let mut bent = sealed.clone();
+        *bent.last_mut().unwrap() ^= 1;
+        assert!(keys.local_open("canvas-ops-2026-W49", &bent).is_err());
+        assert!(keys.local_open("canvas-ops-2026-W49", &sealed[..20]).is_err());
+        let mut v2 = sealed.clone();
+        v2[0] = 2;
+        assert!(keys.local_open("canvas-ops-2026-W49", &v2).is_err());
+        // not the same key as anything else derived from the password
+        assert_ne!(blake3::derive_key(LOCAL_KEY_CONTEXT, &keys.kwk), keys.kwk);
     }
 }
