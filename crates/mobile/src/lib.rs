@@ -516,6 +516,12 @@ impl MobileJournal {
         !self.offline()
     }
 
+    /// How many devices are waiting to be let in (knocks not yet accepted or rejected). Cheap: the app polls it so the sync icon can
+    /// flash the moment someone asks, without Settings being open.
+    pub fn knock_count(&self) -> u32 {
+        self.node.journal().knocks(memorious_core::store::now_ms()).map(|k| k.len() as u32).unwrap_or(0)
+    }
+
     /// Where this journal's sync reaches: "off" (nothing connects), "lan" (the local network only) or "internet" (relays and/or the
     /// public address lookup, as well as the local network).
     pub fn net_level(&self) -> String {
@@ -827,6 +833,7 @@ mod tests {
         let d = dir.path().join("j").to_string_lossy().to_string();
         let j = init_fresh(d.clone(), "pw".into(), false).unwrap();
         assert!(!j.network_on());
+        assert_eq!(j.knock_count(), 0);
         // the journal works as ever
         j.capture_text("on one device".into()).unwrap();
         assert!(j.feed(None, 10).unwrap().contains("on one device"));
