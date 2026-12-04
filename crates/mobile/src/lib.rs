@@ -189,10 +189,16 @@ pub fn join_ticket(dir: String, ticket: String, password: String, lan: bool, int
         (false, true) => NetConfig { local_discovery: false, ..NetConfig::default() },
         (false, false) => return Err(JournalError::Failure { msg: "pick at least one way to connect: the local network or the internet".into() }),
     };
-    // a master password that does not decrypt the journal waits for the right one (`join_progress` says "needs_passcode",
-    // `provide_join_passcode` answers) instead of failing after the other device has already accepted
+    // A master password that does not decrypt the journal waits for the right one (`join_progress` says "needs_passcode",
+    // `provide_join_passcode` answers) instead of failing after the other device has already accepted. An empty password means none
+    // typed yet: the join knocks and is accepted first, and the password is asked for after (not a "wrong" one: none tried yet).
+    let (password, typed) = if password.is_empty() {
+        (format!("pending-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)), false)
+    } else {
+        (password, true)
+    };
     let (node, _report, _used) =
-        rt().block_on(Node::pair_from_ticket_prompting_with(&PathBuf::from(dir), &ticket, &password, true, net))?;
+        rt().block_on(Node::pair_from_ticket_prompting_with(&PathBuf::from(dir), &ticket, &password, typed, net))?;
     node.journal().ensure_device_name(DEFAULT_DEVICE_NAME)?;
     node.journal().ensure_peer_join()?;
     node.journal().ensure_version_seen()?;

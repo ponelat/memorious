@@ -178,6 +178,12 @@ impl Journal {
     /// The password must be the journal's master password — media keys wrapped
     /// by other devices won't unwrap otherwise (checked after the first sync).
     pub fn init_with_secret(root: &Path, secret: [u8; SECRET_LEN], password: &str) -> Result<Self> {
+        Self::init_with_secret_as(root, secret, password, None)
+    }
+
+    /// [`Self::init_with_secret`] as a given device. A join that has to try the master password again makes a new journal each time;
+    /// keeping the device id the same means the device it presents to the others is the same one every time, not a new one per try.
+    pub fn init_with_secret_as(root: &Path, secret: [u8; SECRET_LEN], password: &str, device_id: Option<&str>) -> Result<Self> {
         if root.join("db.sqlite").exists() {
             bail!("journal already exists at {}", root.display());
         }
@@ -197,7 +203,10 @@ impl Journal {
         .context("write keys.json")?;
         let keys = KeySet::derive(password, &salt, &params)?;
         let store = Store::open(&root.join("db.sqlite"), &keys.db_key_hex())?;
-        let device_id = format!("dev-{}", uuid::Uuid::now_v7().simple());
+        let device_id = match device_id {
+            Some(id) if id.starts_with(DEVICE_ID_PREFIX) => id.to_string(),
+            _ => format!("{DEVICE_ID_PREFIX}{}", uuid::Uuid::now_v7().simple()),
+        };
         store.meta_set("device_id", device_id.as_bytes())?;
         store.meta_set("journal_secret", &secret)?;
         Ok(Self {

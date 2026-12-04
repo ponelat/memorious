@@ -229,9 +229,29 @@ pub fn join_identity_path(root: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(n)
 }
 
-/// Forget the kept identity: the next join arrives as a new endpoint.
+/// Where the device id a join presents is kept, next to the kept endpoint identity: a join that has to try the master password again
+/// makes a new journal each time, and must arrive as the same device each time, not a new one per try.
+fn join_device_path(root: &Path) -> std::path::PathBuf {
+    let mut n = root.as_os_str().to_owned();
+    n.push(".join-device");
+    std::path::PathBuf::from(n)
+}
+
+/// The device id a join presents, created (and kept) the first time.
+fn load_join_device(root: &Path) -> Result<String> {
+    let path = join_device_path(root);
+    if let Some(id) = std::fs::read_to_string(&path).ok().map(|s| s.trim().to_string()).filter(|s| s.starts_with("dev-")) {
+        return Ok(id);
+    }
+    let id = format!("dev-{}", uuid::Uuid::now_v7().simple());
+    std::fs::write(&path, &id).context("keep the join device id")?;
+    Ok(id)
+}
+
+/// Forget the kept identity: the next join arrives as a new endpoint and a new device.
 pub fn forget_join_identity(root: &Path) {
     let _ = std::fs::remove_file(join_identity_path(root));
+    let _ = std::fs::remove_file(join_device_path(root));
 }
 
 /// The kept identity, created (and kept) the first time.
@@ -1135,6 +1155,7 @@ impl Node {
         let ticket = JournalTicket::decode(ticket)?;
         let peer_addr = ticket.addr()?;
         let key = load_join_identity(root)?;
+        let device = load_join_device(root)?;
         let guard = AskGuard::begin(
             format!("join:{}", root.display()),
             crate::trust::knock_code(&SecretKey::from_bytes(&key).public().to_string()),
@@ -1142,7 +1163,7 @@ impl Node {
         let mut password = password.to_string();
         let mut wrong = password_is_a_guess;
         loop {
-            let journal = Journal::init_with_secret(root, ticket.secret, &password)?;
+            let journal = Journal::init_with_secret_as(root, ticket.secret, &password, Some(&device))?;
             journal.set_door(ticket.door)?;
             if let Some(cfg) = &net {
                 journal.set_net_config(cfg)?; // before the node starts: the join must not touch a channel that was not chosen

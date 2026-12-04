@@ -216,6 +216,58 @@ async fn a_wrong_master_password_after_accept_waits_for_the_right_one_without_a_
 }
 
 #[tokio::test]
+async fn a_join_without_a_password_asks_for_it_after_the_accept_and_every_try_is_the_same_device() {
+    use memorious_core::node::{join_progress, provide_passcode, AskState};
+    let _one_at_a_time = ASKING.lock().await;
+    let dir = tempdir().unwrap();
+    let ja = strict(&dir.path().join("a"));
+    ja.capture_text("hello").unwrap();
+    let a = std::sync::Arc::new(Node::spawn(ja).await.unwrap());
+    let ticket = a.ticket().unwrap();
+    let b_root = dir.path().join("b");
+    let kept_device = {
+        let mut n = b_root.as_os_str().to_owned();
+        n.push(".join-device");
+        std::path::PathBuf::from(n)
+    };
+
+    // the owner accepts; the person is asked for the password (none tried yet), types a wrong one, is told so, then the right one
+    let owner = a.clone();
+    let kept = kept_device.clone();
+    let person = tokio::spawn(async move {
+        let (mut accepted, mut typed_wrong) = (false, false);
+        let mut device_at_first_ask = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let ks = owner.journal().knocks(memorious_core::store::now_ms()).unwrap();
+            if let (false, Some(k)) = (accepted, ks.first()) {
+                owner.accept_knock(&k.endpoint_id).unwrap();
+                accepted = true;
+            }
+            if let Some(p) = join_progress() {
+                if p.state == AskState::NeedsPasscode && !typed_wrong && !p.wrong_passcode {
+                    device_at_first_ask = Some(std::fs::read_to_string(&kept).unwrap());
+                    provide_passcode("not-the-password".into());
+                    typed_wrong = true;
+                } else if p.state == AskState::NeedsPasscode && typed_wrong && p.wrong_passcode {
+                    assert_eq!(std::fs::read_to_string(&kept).unwrap(), device_at_first_ask.clone().unwrap(), "same device on every try");
+                    provide_passcode("pw".into());
+                    return device_at_first_ask.unwrap();
+                }
+            }
+        }
+    });
+    // no password typed yet: an empty-minded placeholder, "not a guess"
+    let (b, _, used) = Node::pair_from_ticket_prompting(&b_root, &ticket, "placeholder-never-typed", false).await.unwrap();
+    let device = person.await.unwrap();
+    assert_eq!(used, "pw");
+    assert_eq!(b.journal().device_id(), device.trim(), "the journal that results is the device every try presented");
+    assert!(!kept_device.exists(), "kept only while the join is going on");
+    assert_eq!(b.journal().list().unwrap().len(), 1);
+    b.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_second_join_is_refused_before_it_touches_the_first_ones_journal() {
     let _one_at_a_time = ASKING.lock().await;
     let dir = tempdir().unwrap();
