@@ -713,13 +713,13 @@ impl MobileJournal {
                 .map_err(JournalError::from)?
                 .and_then(|b| String::from_utf8(b).ok())
                 .ok_or_else(|| JournalError::Failure {
-                    msg: "no known peer — pair first".into(),
+                    msg: "no other device yet — join or invite one first".into(),
                 })?,
         };
         let t = JournalTicket::decode(&ticket_str).map_err(JournalError::from)?;
         if t.secret != journal.secret() {
             return Err(JournalError::Failure {
-                msg: "ticket is for a different journal".into(),
+                msg: "this invite is for a different journal".into(),
             });
         }
         let addr = t.addr().map_err(JournalError::from)?;

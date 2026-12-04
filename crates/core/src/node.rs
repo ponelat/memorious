@@ -76,7 +76,7 @@ impl std::error::Error for Knocking {}
 /// A failed attempt that is just "the other device is not there (yet)": worth retrying while asking to join.
 fn is_unreachable(e: &anyhow::Error) -> bool {
     let m = format!("{e:#}");
-    m.contains("peer unreachable") || m.contains("connect to peer")
+    m.contains("peer unreachable") || m.contains("device unreachable") || m.contains("connect to peer")
 }
 
 /// The peer closed the connection because our door secret was not the one it expects.
@@ -598,10 +598,10 @@ impl JournalTicket {
         let rest = s
             .trim()
             .strip_prefix(TICKET_PREFIX)
-            .context("not a journal ticket (missing prefix)")?;
+            .context("not a Memorious invite (missing prefix)")?;
         let bytes = data_encoding::BASE32_NOPAD
             .decode(rest.to_uppercase().as_bytes())
-            .context("ticket base32")?;
+            .context("the invite is not valid (base32)")?;
         if let Ok(t) = postcard::from_bytes::<Self>(&bytes) {
             return Ok(t);
         }
@@ -611,7 +611,7 @@ impl JournalTicket {
             secret: [u8; SECRET_LEN],
             addr: AddrWire,
         }
-        let old: Legacy = postcard::from_bytes(&bytes).context("ticket payload")?;
+        let old: Legacy = postcard::from_bytes(&bytes).context("the invite is not valid (payload)")?;
         Ok(Self { secret: old.secret, door: old.secret, addr: old.addr })
     }
 }
@@ -1664,7 +1664,7 @@ impl Node {
     /// One full sync round-trip with the peer at `addr`: events, then media.
     pub async fn sync_with(&self, addr: &EndpointAddr) -> Result<SyncReport> {
         if self.journal.is_isolated()? {
-            anyhow::bail!("this peer is isolated: end isolation before syncing");
+            anyhow::bail!("this device is isolated: end isolation before syncing");
         }
         let mut report = self.sync_events_with(addr).await?;
         if self.journal.is_write_only()? {
@@ -1694,7 +1694,7 @@ impl Node {
     /// is not mistaken for an unreachable peer, and cut off.
     pub async fn sync_events_with_reach(&self, addr: &EndpointAddr, reached: Option<Arc<tokio::sync::Notify>>) -> Result<SyncReport> {
         let guard = AttemptGuard::begin(&self.sync_state, addr.id.to_string());
-        let mut result = Err(anyhow::anyhow!("no door secret"));
+        let mut result = Err(anyhow::anyhow!("no access key to try"));
         let mut used_current = false;
         for door in self.journal.door_attempts(&addr.id.to_string()) {
             used_current = door == self.journal.door();
@@ -1719,7 +1719,7 @@ impl Node {
 
     async fn sync_events_with_inner(&self, addr: &EndpointAddr, door: [u8; SECRET_LEN], reached: &Option<Arc<tokio::sync::Notify>>) -> Result<SyncReport> {
         if self.journal.is_isolated()? {
-            anyhow::bail!("this peer is isolated: end isolation before syncing");
+            anyhow::bail!("this device is isolated: end isolation before syncing");
         }
         let conn = self.connect_ladder(addr, SYNC_ALPN).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
@@ -1764,7 +1764,7 @@ impl Node {
                 }
                 match other {
                     Ok(Some(other)) => bail!("protocol violation: expected HelloAck, got {other:?}"),
-                    Ok(None) => bail!("peer closed during handshake (bad journal secret?)"),
+                    Ok(None) => bail!("the other device closed the connection during the handshake (is it the same journal?)"),
                     Err(e) => return Err(e),
                 }
             }
@@ -1789,7 +1789,7 @@ impl Node {
                 }
                 Some(Msg::EndEvents) => break,
                 Some(other) => bail!("protocol violation: expected Event/EndEvents, got {other:?}"),
-                None => bail!("peer closed mid event stream"),
+                None => bail!("the other device closed the connection mid-sync"),
             }
         }
 
@@ -2345,7 +2345,7 @@ async fn fetch_missing_blobs(
         endpoint.connect(provider.clone(), iroh_blobs::ALPN),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("peer unreachable ({}s)", SYNC_CONNECT_TIMEOUT.as_secs()))?
+    .map_err(|_| anyhow::anyhow!("other device unreachable ({}s)", SYNC_CONNECT_TIMEOUT.as_secs()))?
     .context("connect for blobs")?;
     let mut fetched = 0;
     for hash in missing {
@@ -2654,7 +2654,7 @@ impl<P: ProtocolHandler> ProtocolHandler for Gated<P> {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         if self.journal.is_isolated().unwrap_or(false) {
             connection.close(VarInt::from(CLOSE_ISOLATED), b"isolated");
-            return Err(AcceptError::from_err(std::io::Error::other("this peer is isolated")));
+            return Err(AcceptError::from_err(std::io::Error::other("this device is isolated")));
         }
         // media is for peers that are in, same as events
         if !self.journal.is_peer_allowed(&connection.remote_id().to_string()).unwrap_or(false) {
@@ -2669,7 +2669,7 @@ impl ProtocolHandler for SyncProto {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         if self.journal.is_isolated().unwrap_or(false) {
             connection.close(VarInt::from(CLOSE_ISOLATED), b"isolated");
-            return Err(AcceptError::from_err(std::io::Error::other("this peer is isolated")));
+            return Err(AcceptError::from_err(std::io::Error::other("this device is isolated")));
         }
         let (mut send, mut recv) = connection.accept_bi().await?;
 

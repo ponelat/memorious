@@ -409,7 +409,7 @@ impl Node {
                 Ok(conn)
             }
             None => bail!(
-                "peer unreachable: {} channels tried, {failures} failed, {} s (see Debug network on the peer)",
+                "other device unreachable: {} channels tried, {failures} failed, {} s (see Debug connection on that device)",
                 report.attempts.len(),
                 report.total_ms / 1000
             ),
