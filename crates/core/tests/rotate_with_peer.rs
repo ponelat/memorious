@@ -11,6 +11,7 @@ async fn the_device_that_changed_the_password_reopens_with_it_after_a_peer_synce
     let a = Node::spawn(ja).await.unwrap();
     let b = Node::spawn(jb).await.unwrap();
     a.journal().capture_text("one").unwrap();
+    b.capture_blob(memorious_core::event::MediaKind::Photo, b"from the other device".to_vec()).await.unwrap();
     b.sync_with(&a.addr()).await.unwrap();
     a.sync_with(&b.addr()).await.unwrap();
 
@@ -27,4 +28,32 @@ async fn the_device_that_changed_the_password_reopens_with_it_after_a_peer_synce
             panic!("new password: {e:#}; old password: {old}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_device_on_the_old_password_reopens_knows_it_is_behind_and_catches_up() {
+    let dir = tempdir().unwrap();
+    let (ra, rb) = (dir.path().join("a"), dir.path().join("b"));
+    let ja = Journal::init(&ra, "old-pw").unwrap();
+    let jb = Journal::init_with_secret(&rb, ja.secret(), "old-pw").unwrap();
+    let a = Node::spawn(ja).await.unwrap();
+    let b = Node::spawn(jb).await.unwrap();
+    b.capture_blob(memorious_core::event::MediaKind::Photo, b"b's photo".to_vec()).await.unwrap();
+    a.sync_with(&b.addr()).await.unwrap();
+    b.sync_with(&a.addr()).await.unwrap();
+    assert!(!a.journal().password_stale().unwrap());
+    a.journal().rotate_master_password("new-pw").unwrap();
+    assert!(!a.journal().password_stale().unwrap(), "the device that changed it is not behind");
+    b.sync_with(&a.addr()).await.unwrap();
+    assert!(b.journal().password_stale().unwrap(), "the other device sees the change");
+    a.shutdown().await;
+    b.shutdown().await;
+
+    let b = Journal::open(&rb, "old-pw").expect("a device that has not caught up still opens with what it has");
+    assert!(b.password_stale().unwrap());
+    b.adopt_master_password("new-pw").unwrap();
+    assert!(!b.password_stale().unwrap());
+    drop(b);
+    Journal::open(&rb, "new-pw").expect("and with the new one after");
+    Journal::open(&ra, "new-pw").expect("the changing device too");
 }

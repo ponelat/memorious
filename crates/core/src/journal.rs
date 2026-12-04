@@ -162,6 +162,12 @@ pub struct Journal {
     keys: std::sync::RwLock<KeySet>,
 }
 
+/// Progress of a master-password change in this process: (done, total) steps. (0, 0) when none has run.
+pub static ROTATE_PROGRESS: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64) =
+    (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
+
+const PASSWORD_VERIFIED: &str = "password_verified";
+
 impl Journal {
     /// Create a brand-new journal (fresh secret) in `root`. Fails if one exists.
     pub fn init(root: &Path, password: &str) -> Result<Self> {
@@ -171,6 +177,7 @@ impl Journal {
         // The creator knows the password by definition: publish the proof
         // every later device must pass (see `prove_password`).
         journal.write_password_proof()?;
+        journal.store.meta_set(PASSWORD_VERIFIED, b"1")?;
         Ok(journal)
     }
 
@@ -413,7 +420,38 @@ impl Journal {
     /// `Ok(false)` = nothing to check against (a legacy journal with no
     /// media, seen only from a joiner), `Err` = mismatch.
     pub fn prove_password(&self) -> Result<bool> {
-        self.prove_keys(&self.keys.read().unwrap())
+        let proven = self.prove_keys(&self.keys.read().unwrap())?;
+        if proven {
+            self.store.meta_set(PASSWORD_VERIFIED, b"1")?;
+        }
+        Ok(proven)
+    }
+
+    /// This device has, at some point, had its password confirmed against the journal (it created it, joined and proved it, or
+    /// changed/adopted it). From then on the database key itself is the check at open; other devices' proofs may legitimately
+    /// be under a different password (one of them changed it, or this one did).
+    fn password_verified(&self) -> bool {
+        if matches!(self.store.meta_get(PASSWORD_VERIFIED), Ok(Some(_))) {
+            return true;
+        }
+        // Journals from before the marker existed: the creator knows its password by definition, and a joiner that survived its
+        // first sync passed the proof then (a failed one is wiped).
+        let creator = self.store.all_events().ok().and_then(|evs| {
+            evs.into_iter().min_by(|a, b| (a.recorded_at, &a.event_id).cmp(&(b.recorded_at, &b.event_id))).map(|e| e.device_id == self.device_id)
+        });
+        let synced = self.store.meta_scan("peer_last_ok:").map(|v| !v.is_empty()).unwrap_or(false);
+        creator == Some(true) || synced
+    }
+
+    /// The newest password proof in the log was written by another device and this device's password does not open it: the
+    /// password was changed elsewhere and this device has not caught up (see `adopt_master_password`).
+    pub fn password_stale(&self) -> Result<bool> {
+        let proofs = self.password_proofs()?;
+        let Some(newest) = proofs.first() else { return Ok(false) };
+        if newest.device_id == self.device_id {
+            return Ok(false);
+        }
+        Ok(self.keys.read().unwrap().unwrap(&Self::parse_proof(newest)?).is_err())
     }
 
     /// [`Self::prove_password`], parameterized over a candidate key set — the
@@ -449,7 +487,13 @@ impl Journal {
     /// or it unwrapped another device's media key). A joiner of a legacy
     /// media-less journal can do neither and leaves it to the creator.
     fn ensure_password_proof(&self) -> Result<()> {
-        let proven = self.prove_password()?;
+        let proven = match self.prove_password() {
+            Ok(p) => p,
+            // The database opened, so the password is right for what is on this device; the proofs that disagree are from a
+            // device on another password.
+            Err(e) if self.password_verified() && format!("{e:#}").contains("master password doesn't match") => false,
+            Err(e) => return Err(e),
+        };
         if self.password_proof()?.is_some() {
             return Ok(());
         }
@@ -483,11 +527,18 @@ impl Journal {
     /// out-of-band — the password itself never travels through the event
     /// log (see the module note on pairing tickets).
     pub fn rotate_master_password(&self, new_password: &str) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
         let new_keys = KeySet::derive(new_password, &self.salt(), &self.params)?;
-        for ev in self.store.all_events()? {
+        let events = self.store.all_events()?;
+        // one step per capture, one for re-encrypting the database, one for the proof
+        let total = events.iter().filter(|e| e.kind == EventKind::Capture).count() as u64 + 2;
+        ROTATE_PROGRESS.0.store(0, Relaxed);
+        ROTATE_PROGRESS.1.store(total, Relaxed);
+        for ev in events {
             if ev.kind != EventKind::Capture {
                 continue;
             }
+            ROTATE_PROGRESS.0.fetch_add(1, Relaxed);
             let Some(original) = ev.payload.blob_crypto() else { continue };
             let current = self.latest_capture_envelope(&ev.event_id, original)?;
             let (ck, nonce_base) = self.keys.read().unwrap().unwrap(&current)?;
@@ -496,10 +547,13 @@ impl Journal {
         }
         self.store.rekey(&new_keys.db_key_hex())?;
         *self.keys.write().unwrap() = new_keys;
+        self.store.meta_set(PASSWORD_VERIFIED, b"1")?;
+        ROTATE_PROGRESS.0.fetch_add(1, Relaxed);
         // Moves the proof forward under the new key, so any device that
         // hasn't adopted yet can still verify a *correct* new password once
         // it's told it (see `prove_keys`), and a brand-new joiner works too.
         self.write_password_proof()?;
+        ROTATE_PROGRESS.0.store(total, Relaxed);
         Ok(())
     }
 
@@ -515,6 +569,7 @@ impl Journal {
         }
         self.store.rekey(&candidate_keys.db_key_hex())?;
         *self.keys.write().unwrap() = candidate_keys;
+        self.store.meta_set(PASSWORD_VERIFIED, b"1")?;
         Ok(())
     }
 

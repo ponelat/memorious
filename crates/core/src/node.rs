@@ -2161,6 +2161,7 @@ impl Node {
             "write_only": journal.is_write_only()?,
             "knocks": journal.knocks(unix_now_ms())?,
             "knock_code": crate::trust::knock_code(&self.ep().id().to_string()),
+            "password_stale": journal.password_stale().unwrap_or(false),
             "network": journal.network_name(),
             "retention": journal.retention_policy()?,
             "entries": timeline.entries,

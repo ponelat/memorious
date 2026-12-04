@@ -51,6 +51,21 @@ pub fn export_progress() -> Option<ExportProgress> {
     })
 }
 
+/// How far a master-password change on this device has got: `done` of `total` steps (captures re-wrapped, the database
+/// re-encrypted, the proof written). None before any change has started.
+#[derive(uniffi::Record)]
+pub struct RotateProgress {
+    pub done: u64,
+    pub total: u64,
+}
+
+#[uniffi::export]
+pub fn rotate_progress() -> Option<RotateProgress> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let total = memorious_core::journal::ROTATE_PROGRESS.1.load(Relaxed);
+    (total > 0).then(|| RotateProgress { done: memorious_core::journal::ROTATE_PROGRESS.0.load(Relaxed), total })
+}
+
 type Result<T> = std::result::Result<T, JournalError>;
 
 fn eph_item_json(i: &memorious_core::ephemeral::EphItem, me: &str) -> serde_json::Value {
