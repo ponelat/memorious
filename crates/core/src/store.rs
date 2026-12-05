@@ -67,11 +67,6 @@ impl Store {
         Self::open_with(path, Some(db_key_hex))
     }
 
-    /// Open a legacy plaintext database — only the migration path may do this.
-    pub(crate) fn open_plaintext(path: &Path) -> Result<Self> {
-        Self::open_with(path, None)
-    }
-
     fn open_with(path: &Path, db_key_hex: Option<&str>) -> Result<Self> {
         let conn = Connection::open(path).context("open sqlite")?;
         if let Some(hex) = db_key_hex {

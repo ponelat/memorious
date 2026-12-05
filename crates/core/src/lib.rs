@@ -20,7 +20,6 @@ pub mod mcp_quic;
 pub mod media;
 pub mod membership;
 pub mod mesh;
-pub mod migrate;
 pub mod node;
 pub mod oauth;
 pub mod peer_view;

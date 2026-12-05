@@ -108,8 +108,6 @@ enum Cmd {
     },
     /// Write the derived year/month/day markdown tree + media files.
     ExportMd { out: PathBuf },
-    /// Encrypt a pre-encryption journal in place (old dir kept as backup).
-    MigrateEncrypt,
     /// Rewrite legacy canvas events (`infra`/`ink`) as first-class `ink` events, in place (ids, authors, seq, timestamps unchanged).
     /// Take an archive (the web status page's "archive" row) first. Idempotent.
     MigrateInk,
@@ -330,16 +328,6 @@ async fn main() -> Result<()> {
                 report.media_unchanged
             );
             node.shutdown().await;
-        }
-        Cmd::MigrateEncrypt => {
-            let password = resolve_password(&pw, true)?;
-            let report = memorious_core::migrate::migrate_encrypt(&data, &password).await?;
-            println!(
-                "encrypted: {} events, {} media blobs ({} bytes) re-encrypted",
-                report.events, report.media, report.media_bytes
-            );
-            println!("old journal kept at {}", report.backup_dir.display());
-            println!("other devices must re-pair (delete their data dir, then `join`)");
         }
         Cmd::MigrateInk => {
             let j = open(&pw)?;

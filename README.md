@@ -37,7 +37,6 @@ MEMORIOUS_DATA=./data MEMORIOUS_PASSWORD=… PORT=4600 WEB_DIST=apps/web/dist ca
 
 The master password encrypts everything at rest and is shared by all of a journal's
 devices; the CLI takes `--password` / `MEMORIOUS_PASSWORD` / an interactive prompt.
-Journals from before encryption at rest: `memorious --data <dir> migrate-encrypt`.
 Browser passcode is set via `memorious --data ./data set-passcode …`. Enrichment needs
 `brew install whisper-cpp tesseract` + `~/.cache/whisper/ggml-base.bin`.
 

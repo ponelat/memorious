@@ -423,10 +423,10 @@ than against any wrapped media key (Argon2id in front of both).
 ### Migration & compatibility
 
 Encrypted journals are the only kind the engine opens (single code path; a journal without
-`keys.json` gets a pointed error). `memorious migrate-encrypt` rebuilds a plaintext journal
+`keys.json` gets a pointed error). (`memorious migrate-encrypt`, which rebuilt a plaintext journal
 in place — same journal secret, device id, endpoint key, event ids/seqs/timestamps;
 media re-encrypted under fresh CKs (new blob hashes, payloads rewritten) — leaving the old
-directory beside it as a backup. Peers re-pair fresh, exactly like the protocol rename.
+directory beside it as a backup, was removed 2026-12-05 once every owner journal was encrypted. Peers re-paired fresh, exactly like the protocol rename.)
 Sync ALPN bumps to `memorious/sync/1`; media payloads carry the crypto fields, so old and
 new builds don't interoperate (deliberate, all peers are owner-controlled).
 

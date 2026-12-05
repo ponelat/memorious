@@ -247,7 +247,7 @@ impl Journal {
         let keys_path = root.join(KEYS_FILE);
         if !keys_path.exists() {
             bail!(
-                "journal at {} predates encryption at rest — run `memorious migrate-encrypt`",
+                "journal at {} has no keys.json — it is not an encrypted Memorious journal",
                 root.display()
             );
         }
@@ -1121,14 +1121,14 @@ mod tests {
     }
 
     #[test]
-    fn pre_encryption_journal_gets_a_pointed_error() {
+    fn journal_without_keys_json_gets_a_pointed_error() {
         let dir = tempdir().unwrap();
         let root = dir.path().join("j");
         std::fs::create_dir_all(&root).unwrap();
-        // A legacy journal: db.sqlite present, no keys.json.
-        crate::store::Store::open_plaintext(&root.join("db.sqlite")).unwrap();
+        // db.sqlite present, no keys.json.
+        std::fs::write(root.join("db.sqlite"), b"not a database").unwrap();
         let err = Journal::open(&root, PW).err().expect("must fail");
-        assert!(format!("{err:#}").contains("migrate-encrypt"));
+        assert!(format!("{err:#}").contains("keys.json"));
     }
 
     #[test]
