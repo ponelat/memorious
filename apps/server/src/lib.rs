@@ -27,6 +27,9 @@ use serde::{Deserialize, Serialize};
 
 pub mod mcp;
 pub mod oauth;
+pub mod oauth_store;
+pub mod passcode;
+use passcode::PasscodeExt;
 pub mod embed_sweeper;
 mod ink;
 mod exports;

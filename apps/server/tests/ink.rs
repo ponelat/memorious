@@ -1,6 +1,7 @@
 //! The canvas over HTTP: ink ops are appended per UTC month and read back in order, with an
 //! after-cursor for cheap polling. Auth like everything under /api.
 
+use memorious_server::passcode::PasscodeExt;
 use std::sync::Arc;
 
 use axum::body::Body;

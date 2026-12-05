@@ -1144,45 +1144,6 @@ impl Journal {
         blobs_bytes += index_bytes.saturating_sub(BLOB_INDEX_BASELINE);
         Ok(StorageUsage { db_bytes, blobs_bytes })
     }
-
-    // ---- browser passcode (server peers only) ----
-}
-
-#[cfg(feature = "server")]
-impl Journal {
-    /// Set the browser passcode. Stores only the blake3 hash; latest token-set wins.
-    pub fn set_passcode(&self, passcode: &str) -> Result<Event> {
-        self.store.append_local(
-            &self.device_id,
-            EventKind::TokenSet,
-            Payload::TokenSet {
-                hash: blake3::hash(passcode.as_bytes()).to_hex().to_string(),
-            },
-            false,
-        )
-    }
-
-    /// Check a passcode against the latest token-set event. The comparison
-    /// is constant-time (`blake3::Hash`'s equality), so a wrong guess costs
-    /// the same however many leading characters it gets right.
-    pub fn check_passcode(&self, passcode: &str) -> Result<bool> {
-        let Some(active) = self.active_passcode_hash()? else {
-            return Ok(false); // no passcode set: browser access denied
-        };
-        let Ok(active) = blake3::Hash::from_hex(&active) else {
-            return Ok(false);
-        };
-        Ok(blake3::hash(passcode.as_bytes()) == active)
-    }
-
-    /// Latest wins: recorded_at, then device_id, then seq (same-device
-    /// same-ms sets) — one indexed query in the store, never a log scan.
-    pub fn active_passcode_hash(&self) -> Result<Option<String>> {
-        Ok(self.store.latest_token_set()?.and_then(|e| match e.payload {
-            Payload::TokenSet { hash } => Some(hash),
-            _ => None,
-        }))
-    }
 }
 
 #[cfg(test)]
@@ -1350,18 +1311,6 @@ mod tests {
         assert_eq!(s.blobs_bytes, 0, "no media captured yet: {s:?}");
     }
 
-    #[cfg(feature = "server")]
-    #[test]
-    fn passcode_latest_token_set_wins() {
-        let dir = tempdir().unwrap();
-        let j = Journal::init(&dir.path().join("j"), PW).unwrap();
-        assert!(!j.check_passcode("anything").unwrap()); // none set yet
-        j.set_passcode("first").unwrap();
-        assert!(j.check_passcode("first").unwrap());
-        j.set_passcode("second").unwrap();
-        assert!(!j.check_passcode("first").unwrap());
-        assert!(j.check_passcode("second").unwrap());
-    }
 
     #[test]
     fn version_seen_carries_git_sha_and_build_date_and_is_never_behind_itself() {

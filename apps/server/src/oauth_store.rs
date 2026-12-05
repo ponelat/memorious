@@ -11,7 +11,7 @@ use data_encoding::BASE64URL_NOPAD;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::store::{now_ms, Store};
+use memorious_core::store::{now_ms, Store};
 
 const CLIENT_PREFIX: &str = "oauth/client/";
 const ACCESS_PREFIX: &str = "oauth/at/";
@@ -42,7 +42,7 @@ struct Grant {
     expires_at: i64,
 }
 
-pub use crate::crypto::random_token;
+pub use memorious_core::crypto::random_token;
 
 fn hash(token: &str) -> String {
     blake3::hash(token.as_bytes()).to_hex().to_string()

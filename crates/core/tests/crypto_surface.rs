@@ -39,11 +39,20 @@ fn the_only_key_exchange_group_is_the_hybrid() {
 }
 
 #[test]
-fn the_mobile_crate_builds_the_engine_without_the_server_feature() {
-    let manifest = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../mobile/Cargo.toml")).unwrap();
-    let line = manifest
-        .lines()
-        .find(|l| l.trim_start().starts_with("memorious-core = {") && !l.contains("open-door"))
-        .expect("mobile depends on the engine");
-    assert!(line.contains("default-features = false"), "the iPhone/iPad binary must not carry server-only code: {line}");
+fn the_engine_carries_no_server_only_code_and_mobile_depends_on_nothing_but_it() {
+    let core = core_manifest();
+    for banned in ["clap", "rpassword", "axum", "tower-http"] {
+        assert!(
+            !core.lines().any(|l| l.trim_start().starts_with(&format!("{banned} ")) || l.trim_start().starts_with(&format!("{banned}="))),
+            "crates/core/Cargo.toml depends on {banned}: server/CLI code belongs in apps/server or apps/cli"
+        );
+    }
+    assert!(!core.contains("[[bin]]"), "the CLI lives in apps/cli");
+    for gone in ["/src/oauth.rs", "/src/bin"] {
+        assert!(!std::path::Path::new(&format!("{}{gone}", env!("CARGO_MANIFEST_DIR"))).exists(), "{gone} belongs in apps/server or apps/cli");
+    }
+    let mobile = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../mobile/Cargo.toml")).unwrap();
+    for banned in ["memorious-server", "memorious-cli"] {
+        assert!(!mobile.contains(banned), "the iPhone/iPad crate must not depend on {banned}");
+    }
 }

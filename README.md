@@ -30,7 +30,7 @@ against this repo's `crates/mobile` via UniFFI.
 
 ```bash
 cargo test -p memorious-core                    # engine, incl. 2-peer convergence
-cargo run -p memorious-core --bin memorious -- --data /tmp/j init   # prompts for a master password
+cargo run -p memorious-cli --bin memorious -- --data /tmp/j init   # prompts for a master password
 (cd apps/web && bun install && bun run build)  # web bundle
 MEMORIOUS_DATA=./data MEMORIOUS_PASSWORD=… PORT=4600 WEB_DIST=apps/web/dist cargo run -p memorious-server
 ```

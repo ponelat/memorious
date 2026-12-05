@@ -4762,6 +4762,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "memorious-cli"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "memorious-core",
+ "memorious-server",
+ "rpassword",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "memorious-core"
 version = "0.3.0"
 dependencies = [
@@ -4769,7 +4783,6 @@ dependencies = [
  "argon2",
  "blake3",
  "chacha20poly1305",
- "clap",
  "data-encoding",
  "fastembed",
  "fs2",
@@ -4786,7 +4799,6 @@ dependencies = [
  "ort",
  "postcard",
  "rand 0.9.5",
- "rpassword",
  "rusqlite",
  "rustls",
  "serde",
@@ -4874,6 +4886,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "blake3",
  "data-encoding",
  "http-body-util",
  "image",

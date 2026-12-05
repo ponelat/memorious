@@ -8,17 +8,7 @@ license.workspace = true
 name = "memorious_core"
 path = "src/lib.rs"
 
-[[bin]]
-name = "memorious"
-path = "src/bin/memorious.rs"
-required-features = ["server"]
-
 [features]
-# Everything only a server / CLI peer needs: the browser passcode and the MCP OAuth store, and the CLI's own dependencies (clap,
-# rpassword). ON by default so the server, desktop and CLI build as before; the mobile crate turns it OFF, so the iPhone/iPad binary carries
-# none of it: the engine is what every device type shares.
-default = ["server"]
-server = ["dep:clap", "dep:rpassword"]
 # Local semantic-search embeddings (ONNX via fastembed). Off by default so
 # peers that never run a model (phone, small servers) don't compile or ship it.
 embeddings = ["dep:fastembed", "dep:ort"]
@@ -36,7 +26,6 @@ futures-util = "0.3"
 argon2 = "0.5"
 blake3 = "1"
 chacha20poly1305 = "0.10"
-clap = { version = "4", features = ["derive"], optional = true }
 data-encoding = "2"
 fs2 = "0.4"
 image = "0.25.10"
@@ -45,7 +34,6 @@ iroh-blobs = "0.103"
 n0-future = "0.3"
 postcard = { version = "1", features = ["alloc"] }
 rand = "0.9"
-rpassword = { version = "7", optional = true }
 rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

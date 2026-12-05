@@ -1,5 +1,6 @@
 //! `GET /api/export`: the lossless archive as a zip, behind the same passcode as everything else.
 
+use memorious_server::passcode::PasscodeExt;
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 

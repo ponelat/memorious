@@ -1,6 +1,7 @@
 //! MCP endpoint + single-owner OAuth 2.1: discovery, dynamic client
 //! registration, passcode-gated consent, PKCE token exchange, and the tools.
 
+use memorious_server::passcode::PasscodeExt;
 use std::sync::Arc;
 
 use axum::body::Body;

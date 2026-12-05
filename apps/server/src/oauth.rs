@@ -2,7 +2,7 @@
 //!
 //! No users: the consent page's only credential is the existing browser
 //! passcode. Dynamic client registration (public clients) + PKCE S256 only.
-//! Token bookkeeping is `memorious_core::oauth`; this file is the HTTP face.
+//! Token bookkeeping is `oauth_store`; this file is the HTTP face.
 
 use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
@@ -13,7 +13,8 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use data_encoding::BASE64URL_NOPAD;
-use memorious_core::oauth;
+use crate::oauth_store as oauth;
+use crate::passcode::PasscodeExt;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};

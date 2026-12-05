@@ -13,7 +13,7 @@ mkdir -p "$OUT"
 cp THIRD-PARTY-NOTICES.md "$OUT/"
 
 # CLI (host arch).
-cargo build --release -p memorious-core --bin memorious
+cargo build --release -p memorious-cli --bin memorious
 cp target/release/memorious "$OUT/memorious-cli-macos-arm64"
 
 # Static Linux CLIs (musl, run anywhere incl. NixOS) via cargo-zigbuild. One

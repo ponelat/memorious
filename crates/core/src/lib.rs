@@ -21,8 +21,6 @@ pub mod media;
 pub mod membership;
 pub mod mesh;
 pub mod node;
-#[cfg(feature = "server")]
-pub mod oauth;
 pub mod peer_view;
 pub mod pq;
 pub mod release;

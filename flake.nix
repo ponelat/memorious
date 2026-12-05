@@ -52,7 +52,7 @@
 
           memorious-cli = pkgs.rustPlatform.buildRustPackage (common // {
             pname = "memorious-cli";
-            cargoBuildFlags = [ "-p" "memorious-core" "--bin" "memorious" ];
+            cargoBuildFlags = [ "-p" "memorious-cli" "--bin" "memorious" ];
           });
 
           memorious-server = pkgs.rustPlatform.buildRustPackage (common // {

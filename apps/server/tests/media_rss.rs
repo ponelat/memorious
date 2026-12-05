@@ -10,6 +10,7 @@
 //! frame as it arrives, and samples `RssAnon` (the figure the OOM killer uses;
 //! `VmRSS` also counts the page cache).
 
+use memorious_server::passcode::PasscodeExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;

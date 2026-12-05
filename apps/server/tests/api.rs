@@ -1,6 +1,7 @@
 //! M2 server acceptance: capture all three types over HTTP, auth end to end,
 //! and convergence with a plain core peer over iroh.
 
+use memorious_server::passcode::PasscodeExt;
 use std::sync::Arc;
 
 use axum::body::Body;

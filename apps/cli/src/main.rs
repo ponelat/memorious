@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use memorious_core::event::{MediaKind, Payload};
 use memorious_core::node::JournalTicket;
 use memorious_core::{Journal, Node};
+use memorious_server::passcode::PasscodeExt;
 
 #[derive(Parser)]
 #[command(name = "journal", about = "Infinite Journal peer", version = memorious_core::BUILD_INFO)]

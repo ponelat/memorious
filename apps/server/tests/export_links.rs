@@ -1,5 +1,6 @@
 //! Archive download links: build in the background, then a secret, expiring, resumable URL.
 
+use memorious_server::passcode::PasscodeExt;
 use std::sync::Arc;
 
 use axum::body::Body;

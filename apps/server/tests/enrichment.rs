@@ -1,5 +1,6 @@
 //! M5 acceptance: media arrives → sweeper annotates → searchable, no user action.
 
+use memorious_server::passcode::PasscodeExt;
 use std::sync::Arc;
 
 use axum::body::Body;
