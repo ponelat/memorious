@@ -152,18 +152,6 @@ impl Store {
         Ok(())
     }
 
-    /// Every meta row — the migration tool copies identity wholesale.
-    pub(crate) fn meta_all(&self) -> Result<Vec<(String, Vec<u8>)>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT key, value FROM meta")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
     // ---- event log ----
 
     /// Append an event authored by the local device. Assigns the next seq for `device_id`.

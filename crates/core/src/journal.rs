@@ -159,7 +159,7 @@ pub struct Journal {
     /// Behind a lock, not a plain field: a master-password rotation swaps
     /// this in place (`rotate_master_password`/`adopt_master_password`)
     /// while `Journal` is shared behind `Arc<Node>`.
-    keys: std::sync::RwLock<KeySet>,
+    pub(crate) keys: std::sync::RwLock<KeySet>,
 }
 
 /// Progress of a master-password change in this process: (done, total) steps. (0, 0) when none has run.
@@ -443,17 +443,6 @@ impl Journal {
         creator == Some(true) || synced
     }
 
-    /// The newest password proof in the log was written by another device and this device's password does not open it: the
-    /// password was changed elsewhere and this device has not caught up (see `adopt_master_password`).
-    pub fn password_stale(&self) -> Result<bool> {
-        let proofs = self.password_proofs()?;
-        let Some(newest) = proofs.first() else { return Ok(false) };
-        if newest.device_id == self.device_id {
-            return Ok(false);
-        }
-        Ok(self.keys.read().unwrap().unwrap(&Self::parse_proof(newest)?).is_err())
-    }
-
     /// [`Self::prove_password`], parameterized over a candidate key set — the
     /// same check, but usable *before* `candidate` becomes `self.keys` (see
     /// `adopt_master_password`).
@@ -553,6 +542,8 @@ impl Journal {
         // hasn't adopted yet can still verify a *correct* new password once
         // it's told it (see `prove_keys`), and a brand-new joiner works too.
         self.write_password_proof()?;
+        // The door is derived from the keys, so it has just changed too: a new network name and epoch say so to everyone who sees it.
+        self.bump_network()?;
         ROTATE_PROGRESS.0.store(total, Relaxed);
         Ok(())
     }
@@ -564,12 +555,13 @@ impl Journal {
     /// from anyone else to verify against yet — sync first.
     pub fn adopt_master_password(&self, candidate: &str) -> Result<()> {
         let candidate_keys = KeySet::derive(candidate, &self.salt(), &self.params)?;
-        if !self.prove_keys(&candidate_keys)? {
-            bail!("no other device has published a password proof yet — sync first");
-        }
+        // No check against the log here: the proofs this device holds predate the change (it could not sync, the door had moved), so
+        // they cannot tell a typo from the new password. The door decides at the next sync: a wrong password never passes it, and
+        // entering the right one again fixes a typo.
         self.store.rekey(&candidate_keys.db_key_hex())?;
         *self.keys.write().unwrap() = candidate_keys;
         self.store.meta_set(PASSWORD_VERIFIED, b"1")?;
+        self.clear_stale()?;
         Ok(())
     }
 

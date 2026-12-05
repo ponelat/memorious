@@ -17,6 +17,8 @@ async fn the_device_that_changed_the_password_reopens_with_it_after_a_peer_synce
 
     a.journal().rotate_master_password("new-pw").unwrap();
     a.journal().capture_text("two").unwrap();
+    assert!(b.sync_with(&a.addr()).await.is_err(), "the door moved with the password: b is shut out until it adopts");
+    b.journal().adopt_master_password("new-pw").unwrap();
     b.sync_with(&a.addr()).await.unwrap();
     a.shutdown().await;
     b.shutdown().await;
@@ -44,7 +46,7 @@ async fn a_device_on_the_old_password_reopens_knows_it_is_behind_and_catches_up(
     assert!(!a.journal().password_stale().unwrap());
     a.journal().rotate_master_password("new-pw").unwrap();
     assert!(!a.journal().password_stale().unwrap(), "the device that changed it is not behind");
-    b.sync_with(&a.addr()).await.unwrap();
+    assert!(b.sync_with(&a.addr()).await.is_err(), "the door changed with the password");
     assert!(b.journal().password_stale().unwrap(), "the other device sees the change");
     a.shutdown().await;
     b.shutdown().await;

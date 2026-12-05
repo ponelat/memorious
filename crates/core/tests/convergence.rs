@@ -419,25 +419,24 @@ async fn master_password_rotation_keeps_old_media_readable_for_every_peer() {
     a.journal().rotate_master_password("new-pw").unwrap();
     assert_eq!(a.blob_bytes(&hash).await.unwrap(), b"a photo from before the rotation");
 
-    // The rewrap (and the moved password proof) sync to B like any other
-    // event — but B hasn't adopted the new password yet. It must still read
-    // the same old photo exactly as before: rotating on A must never break
-    // a peer that hasn't caught up.
-    b.sync_with(&a.addr()).await.unwrap();
+    // B has not adopted: the door moved with the password, so it cannot sync. Rotating on A must never break what B already has,
+    // though: it keeps reading the old photo with its old key.
+    assert!(b.sync_with(&a.addr()).await.is_err(), "the door moved with the password");
     assert_eq!(
         b.blob_bytes(&hash).await.unwrap(),
         b"a photo from before the rotation",
         "a peer that hasn't adopted the rotation must keep reading old media with its old key"
     );
 
-    // Adopting with the WRONG password is rejected, and changes nothing.
-    assert!(b.journal().adopt_master_password("not-it").is_err());
-    assert_eq!(b.blob_bytes(&hash).await.unwrap(), b"a photo from before the rotation");
+    // A mistyped password changes nothing about what B can read of the past, and never passes the door; the right one does.
+    b.journal().adopt_master_password("not-it").unwrap();
+    assert!(b.sync_with(&a.addr()).await.is_err(), "a mistyped password never passes the door");
 
     // Once B adopts the real new password, it reads the very same photo —
     // now via the rewrap instead of the original envelope — and a fresh
     // capture made after adopting round-trips too.
     b.journal().adopt_master_password("new-pw").unwrap();
+    b.sync_with(&a.addr()).await.unwrap();
     assert_eq!(b.blob_bytes(&hash).await.unwrap(), b"a photo from before the rotation");
     let new_photo = b.capture_blob(MediaKind::Photo, b"captured after adopting".to_vec()).await.unwrap();
     assert_eq!(

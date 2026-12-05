@@ -53,7 +53,6 @@ pub const SYNC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REACH_BUDGET: Duration = Duration::from_secs(14);
 /// How long a ping lets an already-answering peer keep transferring before it moves on (the rest happens next round).
 pub const TRANSFER_BUDGET: Duration = Duration::from_secs(120);
-const AUTH_CONTEXT: &[u8; 32] = b"memorious auth v0 context key 32";
 /// Close code used when the peer fails journal-secret auth.
 const CLOSE_BAD_AUTH: u32 = 1;
 const CLOSE_ISOLATED: u32 = 2;
@@ -84,7 +83,7 @@ fn is_unreachable(e: &anyhow::Error) -> bool {
 pub struct BadDoor;
 impl std::fmt::Display for BadDoor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "peer refused our journal secret")
+        write!(f, "the other device refused this one: the master password does not match this network's (or it was changed there)")
     }
 }
 impl std::error::Error for BadDoor {}
@@ -324,7 +323,12 @@ impl AddrWire {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Msg {
+    /// First message of a sync, from the initiator: its half of the door challenge and which network it believes it is on.
+    Begin { nonce: [u8; crate::crypto::door_proof::NONCE_LEN], network: String, epoch: u64 },
+    /// The responder's answer: its own nonce, and the network it is on (so a device that was left behind by a key change can tell).
+    Challenge { nonce: [u8; crate::crypto::door_proof::NONCE_LEN], network: String, epoch: u64 },
     Hello {
+        /// `door_proof::hello`: proves the initiator holds the door secret, for these two nonces only.
         auth: [u8; 32],
         heads: Heads,
         addr: AddrWire,
@@ -343,10 +347,6 @@ enum Msg {
         /// The sender's alive slots (UTC 5-minute slots, last 7 days), see alive.rs. Optional for wire compat.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alive: Option<crate::alive::Slots>,
-        /// Set by a device that has just moved to a new endpoint key: signed by the old one, so a member that has not heard of the
-        /// move yet can tell this is the same device. Optional for wire compat.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        handover: Option<crate::rotation::Handover>,
         /// The sender's network name (see `Journal::network_name`). Optional for wire compat.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network: Option<String>,
@@ -355,6 +355,8 @@ enum Msg {
         eph: Option<bool>,
     },
     HelloAck {
+        /// `door_proof::ack`: proves the responder holds the door secret too.
+        proof: [u8; 32],
         heads: Heads,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device: Option<String>,
@@ -642,16 +644,13 @@ fn is_lan_with(ip: &std::net::IpAddr, ours: &[std::net::IpAddr]) -> bool {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JournalTicket {
     pub secret: [u8; SECRET_LEN],
-    /// The door secret in force when the invite was made (differs from `secret` once the network has been rotated).
-    pub door: [u8; SECRET_LEN],
     addr: AddrWire,
 }
 
 impl JournalTicket {
-    pub fn new(secret: [u8; SECRET_LEN], door: [u8; SECRET_LEN], addr: &EndpointAddr) -> Self {
+    pub fn new(secret: [u8; SECRET_LEN], addr: &EndpointAddr) -> Self {
         Self {
             secret,
-            door,
             addr: AddrWire::from_addr(addr),
         }
     }
@@ -691,10 +690,6 @@ impl JournalTicket {
             .context("the invite is not valid (base32)")?;
         postcard::from_bytes::<Self>(&bytes).context("the invite is not valid (payload)")
     }
-}
-
-fn auth_token(secret: &[u8; SECRET_LEN]) -> [u8; 32] {
-    *blake3::keyed_hash(AUTH_CONTEXT, secret).as_bytes()
 }
 
 /// What each known peer is doing right now, from our side: a sync in flight, and the outcome of the last attempt. Plus
@@ -1208,7 +1203,6 @@ impl Node {
         let mut wrong = password_is_a_guess;
         loop {
             let journal = Journal::init_with_secret_as(root, ticket.secret, &password, Some(&device))?;
-            journal.set_door(ticket.door)?;
             if let Some(cfg) = &net {
                 journal.set_net_config(cfg)?; // before the node starts: the join must not touch a channel that was not chosen
             }
@@ -1303,7 +1297,13 @@ impl Node {
     /// The network half of pairing: ask until accepted and pull the event log, then prove the master password by unwrapping a
     /// key from it. A password that does not match is [`WrongPasscode`], not a failure of the join.
     async fn ask_and_prove(node: &Self, peer_addr: &EndpointAddr, guard: &AskGuard, retry_unreachable: bool) -> Result<SyncReport> {
-        let report = node.ask_loop(peer_addr, guard, retry_unreachable).await?;
+        let report = match node.ask_loop(peer_addr, guard, retry_unreachable).await {
+            Ok(r) => r,
+            // The door is derived from the master password, so a wrong one is refused before anything else happens, and (for a join
+            // that can ask) it is the same "needs the password" state as a password that does not decrypt the journal.
+            Err(e) if retry_unreachable && e.downcast_ref::<BadDoor>().is_some() => return Err(WrongPasscode.into()),
+            Err(e) => return Err(e),
+        };
         match node.journal.prove_password() {
             Ok(true) => Ok(report),
             Ok(false) => bail!(
@@ -1344,7 +1344,6 @@ impl Node {
     pub async fn join_write_only(root: &Path, ticket: &str, password: &str) -> Result<Self> {
         let ticket = JournalTicket::decode(ticket)?;
         let journal = Journal::init_with_secret(root, ticket.secret, password)?;
-        journal.set_door(ticket.door)?;
         journal.set_write_only(true)?;
         Self::spawn(journal).await
     }
@@ -1398,57 +1397,6 @@ impl Node {
     /// Write ephemeral shared state (see `ephemeral.rs`): kept in step with the other peers, never part of the event log.
     pub fn eph_set(&self, key: &str, value: serde_json::Value) -> Result<crate::ephemeral::EphItem> {
         self.journal.eph_set(key, value)
-    }
-
-    /// Rotate the network: a new door secret and a new endpoint key for every device that stays (this one included), none of it given
-    /// to anyone who is not listed. Devices that are offline keep their old endpoint until they hear, and are dialled there meanwhile.
-    pub async fn rotate_network(&self) -> Result<usize> {
-        let members = self.journal.rotation_members()?;
-        self.rotate_network_with(&members).await
-    }
-
-    /// Rotate, keeping only the chosen peers (endpoint ids; this device always stays). The listed peers are told the new door; every other
-    /// peer the network knows is forgotten here, so it cannot be dialled again or counted in the next rotation. Returns how many stay.
-    pub async fn rotate_network_keeping(&self, keep: &[String]) -> Result<usize> {
-        let before = self.journal.rotation_members()?;
-        let n = self.rotate_network_with(keep).await?;
-        let me = self.ep().id().to_string();
-        for dropped in before.iter().filter(|m| !keep.contains(m) && **m != me) {
-            let _ = self.remove_peer(dropped);
-        }
-        Ok(n)
-    }
-
-    /// [`Self::rotate_network`] to an explicit list of the endpoints that stay.
-    pub async fn rotate_network_with(&self, members: &[String]) -> Result<usize> {
-        let n = self.journal.publish_rotate(members)?.len();
-        self.finish_rotation().await?;
-        Ok(n)
-    }
-
-    /// If a rotation has been applied to this device, move to its new endpoint key now: bind it, start answering on it, tell the log
-    /// where we are, and stop answering on the old one. Called from the loops that already run; cheap when there is nothing to do.
-    pub async fn finish_rotation(&self) -> Result<bool> {
-        if self.journal.store.meta_get(crate::rotation::REBIND)?.is_none() {
-            return Ok(false);
-        }
-        let old_seed = self.journal.store.meta_get("endpoint_secret")?;
-        let new_key = SecretKey::generate();
-        let (endpoint, resolvers) = bind_endpoint(&self.journal, new_key.clone()).await?;
-        let router = start_router(&endpoint, &self.journal, &self.blobs, &self.fetch_gate, &self.embedder);
-        if let Some(old) = old_seed {
-            self.journal.store.meta_set("endpoint_secret_prev", &old)?;
-        }
-        self.journal.store.meta_set("endpoint_secret", &new_key.to_bytes())?;
-        *self.resolvers.write().unwrap() = resolvers;
-        let old_endpoint = std::mem::replace(&mut *self.endpoint.write().unwrap(), endpoint.clone());
-        let old_router = std::mem::replace(&mut *self.router.lock().await, router);
-        self.journal.store.meta_delete(crate::rotation::REBIND)?;
-        let _ = self.journal.publish_own_endpoint(&endpoint.id().to_string());
-        let _ = old_router.shutdown().await;
-        old_endpoint.close().await;
-        self.lan_refresh();
-        Ok(true)
     }
 
     pub fn endpoint(&self) -> Endpoint {
@@ -1566,7 +1514,7 @@ impl Node {
         if addr.addrs.is_empty() {
             bail!("endpoint address not ready yet");
         }
-        Ok(JournalTicket::new(self.journal.secret(), self.journal.door(), &addr).encode())
+        Ok(JournalTicket::new(self.journal.secret(), &addr).encode())
     }
 
     /// Pairing ticket for this journal, pointing at this peer.
@@ -1575,7 +1523,7 @@ impl Node {
         if addr.addrs.is_empty() {
             bail!("endpoint address not ready yet");
         }
-        Ok(JournalTicket::new(self.journal.secret(), self.journal.door(), &addr).encode())
+        Ok(JournalTicket::new(self.journal.secret(), &addr).encode())
     }
 
     /// Store media bytes in the blob store and append a capture event referencing them.
@@ -1855,49 +1803,52 @@ impl Node {
     /// is not mistaken for an unreachable peer, and cut off.
     pub async fn sync_events_with_reach(&self, addr: &EndpointAddr, reached: Option<Arc<tokio::sync::Notify>>) -> Result<SyncReport> {
         let guard = AttemptGuard::begin(&self.sync_state, addr.id.to_string());
-        let mut result = Err(anyhow::anyhow!("no access key to try"));
-        let mut used_current = false;
-        for door in self.journal.door_attempts(&addr.id.to_string()) {
-            used_current = door == self.journal.door();
-            result = self.sync_events_with_inner(addr, door, &reached).await;
-            if !matches!(&result, Err(e) if e.downcast_ref::<BadDoor>().is_some()) {
-                break;
-            }
-        }
+        let result = self.sync_events_with_inner(addr, &reached).await;
         if result.is_ok() {
             self.note_good(addr).await;
-            let _ = self.journal.apply_rotation();
-            let _ = self.finish_rotation().await;
-            let _ = self.journal.forget_superseded();
-            // it answered to the current door secret, so it has caught up
-            if self.journal.door_pending(&addr.id.to_string()) && used_current {
-                let _ = self.journal.clear_door_pending(&addr.id.to_string());
-            }
         }
         guard.finish(result.as_ref().err().map(|e| format!("{e:#}")));
         result
     }
 
-    async fn sync_events_with_inner(&self, addr: &EndpointAddr, door: [u8; SECRET_LEN], reached: &Option<Arc<tokio::sync::Notify>>) -> Result<SyncReport> {
+    async fn sync_events_with_inner(&self, addr: &EndpointAddr, reached: &Option<Arc<tokio::sync::Notify>>) -> Result<SyncReport> {
         if self.journal.is_isolated()? {
             anyhow::bail!("this device is isolated: end isolation before syncing");
         }
         let conn = self.connect_ladder(addr, SYNC_ALPN).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
 
+        // The door is a challenge-response: each side adds a fresh nonce, so nothing recorded from one sync works in the next.
+        let door = self.journal.door();
+        let my_nonce = crate::crypto::door_proof::nonce();
+        write_msg(&mut send, &Msg::Begin { nonce: my_nonce, network: self.journal.network_name(), epoch: self.journal.network_epoch() }).await?;
+        let (their_nonce, their_network, their_epoch) = match read_msg(&mut recv).await {
+            Ok(Some(Msg::Challenge { nonce, network, epoch })) => (nonce, network, epoch),
+            other => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                if knocked_back(&conn) {
+                    return Err(Knocking { code: crate::trust::knock_code(&self.ep().id().to_string()) }.into());
+                }
+                match other {
+                    Ok(Some(other)) => bail!("protocol violation: expected Challenge, got {other:?}"),
+                    Ok(None) => bail!("the other device closed the connection during the handshake (is it the same journal?)"),
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+
         let my_addr = self.addr_with_relay().await;
         let _ = self.journal.touch_alive(unix_now_ms());
         write_msg(
             &mut send,
             &Msg::Hello {
-                auth: auth_token(&door),
+                auth: crate::crypto::door_proof::hello(&door, &my_nonce, &their_nonce),
                 heads: self.journal.store.heads()?,
                 addr: AddrWire::from_addr(&my_addr),
                 device: Some(self.journal.device_id().to_string()),
                 media: self.media_held().await.ok(),
                 receive: self.journal.is_write_only()?.then_some(false),
                 alive: self.journal.alive_self().ok(),
-                handover: self.journal.handover_for(self.ep().id().as_bytes()),
                 network: Some(self.journal.network_name()),
                 eph: Some(true),
             },
@@ -1907,7 +1858,12 @@ impl Node {
         let mut peer_eph = false;
         let first = read_msg(&mut recv).await;
         let (peer_heads, peer_device, peer_media, peer_receive, peer_alive) = match first {
-            Ok(Some(Msg::HelloAck { heads, device, media, receive, alive, network, eph, .. })) => {
+            Ok(Some(Msg::HelloAck { proof, heads, device, media, receive, alive, network, eph, .. })) => {
+                // The other end must hold the door too, not just be the endpoint id we dialled.
+                if !crate::crypto::door_proof::same(&proof, &crate::crypto::door_proof::ack(&door, &my_nonce, &their_nonce)) {
+                    bail!("the other device did not prove it holds this network's keys");
+                }
+                let _ = self.journal.observe_network(&their_network, their_epoch, true);
                 peer_eph = eph == Some(true);
                 if let Some(n) = &network {
                     let _ = self.journal.store.meta_set(&format!("peer_network:{}", addr.id), n.as_bytes());
@@ -1921,6 +1877,8 @@ impl Node {
                     return Err(Knocking { code: crate::trust::knock_code(&self.ep().id().to_string()) }.into());
                 }
                 if bad_door(&conn) {
+                    // Refused. If that device is further along (a higher epoch), the keys were changed elsewhere: say so.
+                    let _ = self.journal.observe_network(&their_network, their_epoch, false);
                     return Err(BadDoor.into());
                 }
                 match other {
@@ -2038,7 +1996,7 @@ impl Node {
     }
 
     /// Remove a peer: forget it entirely, so it stops being dialled and, if it syncs with us again, it is a first knock. The network
-    /// Removing is not rotating: rotate the network (`rotate_network`) to shut a device out for good.
+    /// Removing is not shutting a device out: rotate the keys (change the master password, `Journal::rotate_master_password`) for that.
     pub fn remove_peer(&self, endpoint_id: &str) -> Result<()> {
         self.journal.remove_peer(endpoint_id)?;
         self.sync_state.attempts.lock().unwrap().remove(endpoint_id);
@@ -2048,8 +2006,6 @@ impl Node {
     /// Known sync peers with their device mapping, last contact, and (when
     /// the endpoint still holds a live path) the transport in use.
     pub async fn peers(&self) -> Result<Vec<PeerInfo>> {
-        let _ = self.finish_rotation().await;
-        let _ = self.journal.forget_superseded();
         let store = &self.journal.store;
         let mut out = Vec::new();
         // every peer we have synced with, plus those accepted but not yet synced with (listed at once, as pending)
@@ -2835,24 +2791,37 @@ impl ProtocolHandler for SyncProto {
         }
         let (mut send, mut recv) = connection.accept_bi().await?;
 
+        // Begin -> Challenge: our nonce goes back with the network we are on, before anything is trusted.
+        let (their_nonce, their_network, their_epoch) = match read_msg(&mut recv).await.map_err(acc)? {
+            Some(Msg::Begin { nonce, network, epoch }) => (nonce, network, epoch),
+            _ => return Err(AcceptError::from_err(std::io::Error::other("protocol violation: expected Begin"))),
+        };
+        let my_nonce = crate::crypto::door_proof::nonce();
+        write_msg(
+            &mut send,
+            &Msg::Challenge { nonce: my_nonce, network: self.journal.network_name(), epoch: self.journal.network_epoch() },
+        )
+        .await
+        .map_err(acc)?;
+        let door = self.journal.door();
+
         let mut initiator_eph = false;
         let (heads, initiator_addr, initiator_device, initiator_media, initiator_receive, initiator_alive) =
             match read_msg(&mut recv).await.map_err(acc)? {
-                Some(Msg::Hello { auth, heads, addr, device, media, receive, alive, handover, network, eph, .. }) => {
+                Some(Msg::Hello { auth, heads, addr, device, media, receive, alive, network, eph, .. }) => {
                     initiator_eph = eph == Some(true);
-                    if let Some(n) = &network {
-                        let _ = self.journal.store.meta_set(&format!("peer_network:{}", connection.remote_id()), n.as_bytes());
-                    }
-                    if !self.journal.door_admits(&connection.remote_id().to_string(), &auth, auth_token) {
-                        tracing::warn!("sync refused: {} presented a different journal secret than this network's current one ({})", connection.remote_id(), self.journal.network_name());
+                    if !crate::crypto::door_proof::same(&auth, &crate::crypto::door_proof::hello(&door, &their_nonce, &my_nonce)) {
+                        tracing::warn!("sync refused: {} did not prove it holds this network's keys ({})", connection.remote_id(), self.journal.network_name());
+                        // If it is on a newer epoch, we were the one left behind: remember it, so the app can ask for the new password.
+                        let _ = self.journal.observe_network(&their_network, their_epoch, false);
                         connection.close(VarInt::from(CLOSE_BAD_AUTH), b"bad auth");
                         return Err(AcceptError::from_err(std::io::Error::other(
                             "peer failed journal auth",
                         )));
                     }
-                    if let Some(h) = &handover {
-                        // a member that moved to a new endpoint key: let it in on the old key's word
-                        let _ = self.journal.accept_handover(connection.remote_id().as_bytes(), h);
+                    let _ = self.journal.observe_network(&their_network, their_epoch, true);
+                    if let Some(n) = &network {
+                        let _ = self.journal.store.meta_set(&format!("peer_network:{}", connection.remote_id()), n.as_bytes());
                     }
                     (heads, addr.to_addr().map_err(acc)?, device, media, receive, alive)
                 }
@@ -2877,6 +2846,7 @@ impl ProtocolHandler for SyncProto {
         write_msg(
             &mut send,
             &Msg::HelloAck {
+                proof: crate::crypto::door_proof::ack(&door, &their_nonce, &my_nonce),
                 heads: my_heads,
                 device: Some(self.journal.device_id().to_string()),
                 media: my_media,
@@ -2926,8 +2896,6 @@ impl ProtocolHandler for SyncProto {
             .map_err(acc)?;
         send.finish()?;
 
-        // A rotation may have just arrived in what the peer sent.
-        let _ = self.journal.apply_rotation();
         // Events are converged both ways at this point — a real contact.
         let _ = self.journal.record_sync_contact(
             &connection.remote_id().to_string(),
@@ -3015,7 +2983,7 @@ mod tests {
     fn ticket_round_trips() {
         let addr = EndpointAddr::new(SecretKey::generate().public())
             .with_ip_addr("127.0.0.1:4242".parse().unwrap());
-        let ticket = JournalTicket::new([7u8; SECRET_LEN], [8u8; SECRET_LEN], &addr);
+        let ticket = JournalTicket::new([7u8; SECRET_LEN], &addr);
         let s = ticket.encode();
         assert!(s.starts_with("memorious"));
         let back = JournalTicket::decode(&s).unwrap();
@@ -3038,7 +3006,7 @@ mod tests {
         });
         let msg: Msg = serde_json::from_value(old_hello).unwrap();
         assert!(matches!(msg, Msg::Hello { device: None, media: None, .. }));
-        let old_ack = serde_json::json!({ "HelloAck": { "heads": crate::store::Heads::new() } });
+        let old_ack = serde_json::json!({ "HelloAck": { "proof": vec![0u8; 32], "heads": crate::store::Heads::new() } });
         let msg: Msg = serde_json::from_value(old_ack).unwrap();
         assert!(matches!(msg, Msg::HelloAck { device: None, media: None, .. }));
     }
@@ -3112,17 +3080,6 @@ mod tests {
         for ip in ["8.8.8.8", "196.25.1.1", "2001:4860::1"] {
             assert!(!is_lan_ip(&ip.parse().unwrap()), "{ip} should not be LAN");
         }
-    }
-
-    #[test]
-    fn auth_token_is_keyed_and_deterministic() {
-        let a = auth_token(&[1u8; SECRET_LEN]);
-        let b = auth_token(&[1u8; SECRET_LEN]);
-        let c = auth_token(&[2u8; SECRET_LEN]);
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-        // and it is not just the raw secret or a plain hash of it
-        assert_ne!(a[..], blake3::hash(&[1u8; SECRET_LEN]).as_bytes()[..]);
     }
 
     /// Provider that accepts the blobs ALPN and resets the response stream with

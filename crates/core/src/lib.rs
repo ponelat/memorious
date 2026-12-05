@@ -26,7 +26,7 @@ pub mod peer_view;
 pub mod pq;
 pub mod release;
 pub mod retention;
-pub mod rotation;
+pub mod network;
 pub mod search;
 #[cfg(feature = "embeddings")]
 pub mod embed_local;

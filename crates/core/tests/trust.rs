@@ -172,7 +172,7 @@ async fn a_joining_device_waits_showing_its_code_until_the_owner_accepts() {
 }
 
 #[tokio::test]
-async fn a_wrong_master_password_after_accept_waits_for_the_right_one_without_a_second_knock() {
+async fn a_wrong_master_password_is_asked_for_again_before_any_knock_and_one_knock_in_total() {
     use memorious_core::node::{join_progress, provide_passcode, AskState};
     let _one_at_a_time = ASKING.lock().await;
     let dir = tempdir().unwrap();
@@ -185,7 +185,7 @@ async fn a_wrong_master_password_after_accept_waits_for_the_right_one_without_a_
     // the owner accepts the one knock; then, once the joiner says it needs the passcode, a person types the right one
     let owner = a.clone();
     let person = tokio::spawn(async move {
-        let mut accepted = false;
+        let (mut accepted, mut provided) = (false, false);
         let mut knocks_seen = 0;
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -195,12 +195,15 @@ async fn a_wrong_master_password_after_accept_waits_for_the_right_one_without_a_
                 owner.accept_knock(&k.endpoint_id).unwrap();
                 accepted = true;
             }
-            if let Some(p) = join_progress() {
+            if let (false, Some(p)) = (provided, join_progress()) {
                 if p.state == AskState::NeedsPasscode {
                     assert!(p.wrong_passcode, "a typed password that failed is reported as wrong");
                     provide_passcode("pw".into());
-                    return knocks_seen;
+                    provided = true;
                 }
+            }
+            if provided && accepted {
+                return knocks_seen;
             }
         }
     });
@@ -216,7 +219,7 @@ async fn a_wrong_master_password_after_accept_waits_for_the_right_one_without_a_
 }
 
 #[tokio::test]
-async fn a_join_without_a_password_asks_for_it_after_the_accept_and_every_try_is_the_same_device() {
+async fn a_join_without_a_password_asks_for_it_and_every_try_is_the_same_device() {
     use memorious_core::node::{join_progress, provide_passcode, AskState};
     let _one_at_a_time = ASKING.lock().await;
     let dir = tempdir().unwrap();
@@ -235,7 +238,7 @@ async fn a_join_without_a_password_asks_for_it_after_the_accept_and_every_try_is
     let owner = a.clone();
     let kept = kept_device.clone();
     let person = tokio::spawn(async move {
-        let (mut accepted, mut typed_wrong) = (false, false);
+        let (mut accepted, mut typed_wrong, mut typed_right) = (false, false, false);
         let mut device_at_first_ask = None;
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -244,7 +247,7 @@ async fn a_join_without_a_password_asks_for_it_after_the_accept_and_every_try_is
                 owner.accept_knock(&k.endpoint_id).unwrap();
                 accepted = true;
             }
-            if let Some(p) = join_progress() {
+            if let (false, Some(p)) = (typed_right, join_progress()) {
                 if p.state == AskState::NeedsPasscode && !typed_wrong && !p.wrong_passcode {
                     device_at_first_ask = Some(std::fs::read_to_string(&kept).unwrap());
                     provide_passcode("not-the-password".into());
@@ -252,8 +255,11 @@ async fn a_join_without_a_password_asks_for_it_after_the_accept_and_every_try_is
                 } else if p.state == AskState::NeedsPasscode && typed_wrong && p.wrong_passcode {
                     assert_eq!(std::fs::read_to_string(&kept).unwrap(), device_at_first_ask.clone().unwrap(), "same device on every try");
                     provide_passcode("pw".into());
-                    return device_at_first_ask.unwrap();
+                    typed_right = true;
                 }
+            }
+            if typed_right && accepted {
+                return device_at_first_ask.unwrap();
             }
         }
     });
@@ -279,8 +285,10 @@ async fn run_join(
 ) -> anyhow::Result<(Node, String)> {
     use memorious_core::node::{join_progress, provide_passcode, AskState};
     let owner = a.clone();
+    // The door is derived from the master password, so a wrong or missing one is refused *before* the knock: the person types the
+    // password first, and only then does a knock appear for the owner to accept.
     let person = tokio::spawn(async move {
-        let mut accepted = false;
+        let (mut accepted, mut provided) = (false, when_asked.is_none());
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             let ks = owner.journal().knocks(memorious_core::store::now_ms()).unwrap();
@@ -288,16 +296,16 @@ async fn run_join(
                 owner.accept_knock(&k.endpoint_id).unwrap();
                 accepted = true;
             }
-            if let (Some((change_to, typed)), Some(p)) = (when_asked, join_progress()) {
+            if let (false, Some((change_to, typed)), Some(p)) = (provided, when_asked, join_progress()) {
                 if p.state == AskState::NeedsPasscode {
                     if let Some(new) = change_to {
                         owner.journal().rotate_master_password(new).unwrap(); // the owner changes it while the joiner is being asked
                     }
                     provide_passcode(typed.into());
-                    return;
+                    provided = true;
                 }
             }
-            if when_asked.is_none() && accepted {
+            if provided && accepted {
                 return;
             }
         }

@@ -26,6 +26,9 @@ const SALT_CONTEXT: &str = "memorious kdf salt v1";
 const DB_KEY_CONTEXT: &str = "memorious db key v1";
 const WRAP_KEY_CONTEXT: &str = "memorious wrap key v1";
 const LOCAL_KEY_CONTEXT: &str = "memorious local cache key v1";
+const DOOR_CONTEXT: &str = "memorious door v2";
+const AUTH_HELLO_CONTEXT: &[u8] = b"memorious auth v2 hello";
+const AUTH_ACK_CONTEXT: &[u8] = b"memorious auth v2 ack";
 /// First byte of a sealed local file: the format, so it can change.
 const LOCAL_FORMAT: u8 = 1;
 
@@ -82,6 +85,13 @@ impl KeySet {
         };
         mk.zeroize();
         Ok(set)
+    }
+
+    /// The door secret: what a device must know to be let into the network. A one-way derivation of the master key, so it changes
+    /// exactly when the password does, and only a device that has the password can compute it. Symmetric and 256-bit, so quantum
+    /// attacks only halve it; the strength that matters is the password's.
+    pub fn door(&self) -> [u8; KEY_LEN] {
+        blake3::derive_key(DOOR_CONTEXT, &self.kwk)
     }
 
     /// Raw-key form for `PRAGMA key = "x'…'"` — the password stretching already
@@ -183,59 +193,6 @@ impl KeySet {
         kwk.copy_from_slice(&b[KEY_LEN..]);
         Self { db_key, kwk }
     }
-}
-
-const SEAL_CONTEXT: &str = "memorious seal to endpoint v1";
-
-fn seal_key(shared: &[u8; 32], epk: &[u8; 32], recipient: &[u8; 32]) -> [u8; 32] {
-    let mut input = Vec::with_capacity(96);
-    input.extend_from_slice(shared);
-    input.extend_from_slice(epk);
-    input.extend_from_slice(recipient);
-    let k = blake3::derive_key(SEAL_CONTEXT, &input);
-    input.zeroize();
-    k
-}
-
-/// Seal `plaintext` so that only the holder of the ed25519 secret behind `recipient_pub` can open it. `recipient_pub` is an iroh
-/// endpoint id (its public key), so any peer's address doubles as the key to send it something private: an ephemeral X25519 key
-/// agreement against that key (converted to its Montgomery form), then XChaCha20-Poly1305. Output: ephemeral key (32) ‖ nonce (24) ‖ ciphertext.
-pub fn seal_to_endpoint(recipient_pub: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>> {
-    use curve25519_dalek::montgomery::MontgomeryPoint;
-    let r = ed25519_dalek::VerifyingKey::from_bytes(recipient_pub).context("not a valid endpoint key")?.to_montgomery();
-    let mut e = [0u8; 32];
-    rand::rngs::OsRng.try_fill_bytes(&mut e)?;
-    let epk = MontgomeryPoint::mul_base_clamped(e);
-    let shared = r.mul_clamped(e);
-    e.zeroize();
-    let key = seal_key(shared.as_bytes(), epk.as_bytes(), r.as_bytes());
-    let mut nonce = [0u8; WRAP_NONCE_LEN];
-    rand::rngs::OsRng.try_fill_bytes(&mut nonce)?;
-    let ct = XChaCha20Poly1305::new((&key).into())
-        .encrypt(XNonce::from_slice(&nonce), plaintext)
-        .map_err(|_| anyhow::anyhow!("seal"))?;
-    let mut out = Vec::with_capacity(32 + WRAP_NONCE_LEN + ct.len());
-    out.extend_from_slice(epk.as_bytes());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&ct);
-    Ok(out)
-}
-
-/// Open what [`seal_to_endpoint`] sealed, with the endpoint's secret key (the 32-byte seed iroh keeps). Fails for anyone else.
-pub fn open_sealed(seed: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>> {
-    use curve25519_dalek::montgomery::MontgomeryPoint;
-    if sealed.len() < 32 + WRAP_NONCE_LEN + TAG_LEN {
-        bail!("sealed box too short");
-    }
-    let epk = MontgomeryPoint(sealed[..32].try_into().expect("32 bytes"));
-    let mut scalar = ed25519_dalek::SigningKey::from_bytes(seed).to_scalar_bytes();
-    let mine = MontgomeryPoint::mul_base_clamped(scalar);
-    let shared = epk.mul_clamped(scalar);
-    scalar.zeroize();
-    let key = seal_key(shared.as_bytes(), epk.as_bytes(), mine.as_bytes());
-    XChaCha20Poly1305::new((&key).into())
-        .decrypt(XNonce::from_slice(&sealed[32..32 + WRAP_NONCE_LEN]), &sealed[32 + WRAP_NONCE_LEN..])
-        .map_err(|_| anyhow::anyhow!("not sealed to this endpoint"))
 }
 
 /// A sealed blob ready for ingest: ciphertext plus the material to wrap.
@@ -453,20 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn sealed_to_an_endpoint_opens_only_for_that_endpoint() {
-        let a = iroh::SecretKey::generate();
-        let b = iroh::SecretKey::generate();
-        let sealed = seal_to_endpoint(a.public().as_bytes(), b"the new secret").unwrap();
-        assert_eq!(open_sealed(&a.to_bytes(), &sealed).unwrap(), b"the new secret");
-        assert!(open_sealed(&b.to_bytes(), &sealed).is_err(), "another endpoint cannot open it");
-        let mut tampered = sealed.clone();
-        *tampered.last_mut().unwrap() ^= 1;
-        assert!(open_sealed(&a.to_bytes(), &tampered).is_err());
-        // randomized: sealing twice gives different bytes
-        assert_ne!(sealed, seal_to_endpoint(a.public().as_bytes(), b"the new secret").unwrap());
-    }
-
-    #[test]
     fn wrap_is_randomized() {
         let salt = salt_from_secret(&[2u8; SECRET_LEN]);
         let keys = KeySet::derive("pw", &salt, &tiny_params()).unwrap();
@@ -504,5 +447,43 @@ mod tests {
         assert!(keys.local_open("canvas-ops-2026-W49", &v2).is_err());
         // not the same key as anything else derived from the password
         assert_ne!(blake3::derive_key(LOCAL_KEY_CONTEXT, &keys.kwk), keys.kwk);
+    }
+}
+
+/// Proofs that two devices both hold the door secret, bound to a fresh nonce from each side so a recording of one is useless in the
+/// next handshake (and cannot be used to test password guesses offline).
+pub mod door_proof {
+    use super::{AUTH_ACK_CONTEXT, AUTH_HELLO_CONTEXT, KEY_LEN};
+
+    pub const NONCE_LEN: usize = 16;
+
+    fn mac(context: &[u8], door: &[u8; KEY_LEN], initiator: &[u8; NONCE_LEN], responder: &[u8; NONCE_LEN]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new_keyed(door);
+        h.update(context);
+        h.update(initiator);
+        h.update(responder);
+        *h.finalize().as_bytes()
+    }
+
+    /// What the initiator sends in `Hello`.
+    pub fn hello(door: &[u8; KEY_LEN], initiator: &[u8; NONCE_LEN], responder: &[u8; NONCE_LEN]) -> [u8; 32] {
+        mac(AUTH_HELLO_CONTEXT, door, initiator, responder)
+    }
+
+    /// What the responder sends in `HelloAck`, so the initiator knows the other end holds the door too.
+    pub fn ack(door: &[u8; KEY_LEN], initiator: &[u8; NONCE_LEN], responder: &[u8; NONCE_LEN]) -> [u8; 32] {
+        mac(AUTH_ACK_CONTEXT, door, initiator, responder)
+    }
+
+    /// Constant-time comparison.
+    pub fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
+        blake3::Hash::from_bytes(*a) == blake3::Hash::from_bytes(*b)
+    }
+
+    pub fn nonce() -> [u8; NONCE_LEN] {
+        use rand::TryRngCore;
+        let mut n = [0u8; NONCE_LEN];
+        rand::rngs::OsRng.try_fill_bytes(&mut n).expect("os randomness");
+        n
     }
 }
