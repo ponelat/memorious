@@ -1,0 +1,21 @@
+[package]
+name = "memorious-migrate"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "One-shot migrations for an owner's own journals. Kept out of the shipping engine on purpose; see docs/PROD-MIGRATIONS.md in the super repo."
+
+[[bin]]
+name = "memorious-migrate"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+iroh-blobs = "0.103"
+memorious-core = { path = "../../crates/core" }
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+tempfile = "3"

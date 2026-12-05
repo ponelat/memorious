@@ -4806,6 +4806,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "memorious-migrate"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "iroh-blobs",
+ "memorious-core",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "memorious-mobile"
 version = "0.1.0"
 dependencies = [
