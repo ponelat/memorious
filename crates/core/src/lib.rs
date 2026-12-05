@@ -23,6 +23,7 @@ pub mod mesh;
 pub mod node;
 pub mod oauth;
 pub mod peer_view;
+pub mod pq;
 pub mod release;
 pub mod retention;
 pub mod rotation;

@@ -963,7 +963,10 @@ async fn bind_endpoint(journal: &Journal, secret_key: SecretKey) -> Result<(Endp
     // The endpoint is bound twice at most: first on the UDP ports it had last time (an invite carries them, so a port that moved on every
     // start made every earlier invite point at nothing), then, if one of those is taken, on fresh ones.
     let build = |ports: Option<(Option<u16>, Option<u16>)>| -> Result<iroh::endpoint::Builder> {
-        let mut builder = Endpoint::builder(presets::Minimal).secret_key(secret_key.clone()).relay_mode(relay_mode.clone());
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .crypto_provider(crate::pq::provider())
+            .secret_key(secret_key.clone())
+            .relay_mode(relay_mode.clone());
         // iroh's port mapper probes the router (UPnP, PCP, NAT-PMP): local-network traffic, and iOS shows its "find devices on your
         // local network" prompt for it. It only helps reach across the internet, so a journal that stays off the internet (offline, or
         // local network only) never runs it.
@@ -3202,6 +3205,7 @@ mod tests {
 
     async fn bind_reset_provider(handler: ResetBlobs) -> (Endpoint, Router, EndpointAddr) {
         let endpoint = Endpoint::builder(presets::Minimal)
+            .crypto_provider(crate::pq::provider())
             .relay_mode(iroh::RelayMode::Disabled)
             .bind()
             .await

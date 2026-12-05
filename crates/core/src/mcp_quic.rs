@@ -189,6 +189,7 @@ impl McpClient {
     pub async fn connect(ticket: &str) -> Result<Self> {
         let t = AgentTicket::decode(ticket)?;
         let endpoint = Endpoint::builder(presets::Minimal)
+            .crypto_provider(crate::pq::provider())
             .relay_mode(iroh::RelayMode::Custom(crate::node::default_relay_map()?))
             .bind()
             .await.context("bind iroh endpoint")?;
