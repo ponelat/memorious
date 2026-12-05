@@ -50,7 +50,7 @@ fn watch_rss(flag: Arc<AtomicBool>) -> (Arc<AtomicU64>, std::thread::JoinHandle<
     (peak, handle)
 }
 
-#[cfg(target_os = \"linux\")]
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_status_burst_and_export_stay_small() {
     let dir = tempfile::tempdir().unwrap();
