@@ -120,6 +120,13 @@ pub struct BlobCrypto {
     pub nonce: String,
 }
 
+impl BlobCrypto {
+    /// A well-formed but meaningless envelope, for tests that need a media payload and never open its blob.
+    pub fn placeholder() -> Self {
+        Self { ck: "AAAA".into(), nonce: "AAAA".into() }
+    }
+}
+
 /// The wire/storage shape of every payload kind this build understands.
 /// Never used directly outside this module — `Payload` wraps it with an
 /// `Unknown` escape hatch (see module docs on `Payload`).
@@ -134,16 +141,13 @@ enum PayloadKnown {
         hash: String,
         /// Plaintext length in bytes.
         size: u64,
-        /// `None` only in pre-encryption journals awaiting `migrate-encrypt`
-        /// (and in tests); every capture path writes `Some`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        crypto: Option<BlobCrypto>,
+        /// The wrapped content key: every media payload carries one.
+        crypto: BlobCrypto,
     },
     Audio {
         hash: String,
         size: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        crypto: Option<BlobCrypto>,
+        crypto: BlobCrypto,
         /// What the recording *is* — decided once, at capture. Absent on the
         /// wire means `Voice`, so pre-2026-08-23 events and peers stay valid.
         /// Drives capture quality, enrichment and retention — see `retention.rs`.
@@ -153,8 +157,7 @@ enum PayloadKnown {
     Video {
         hash: String,
         size: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        crypto: Option<BlobCrypto>,
+        crypto: BlobCrypto,
     },
     Redact {
         target: String,
@@ -204,18 +207,18 @@ pub enum Payload {
     Photo {
         hash: String,
         size: u64,
-        crypto: Option<BlobCrypto>,
+        crypto: BlobCrypto,
     },
     Audio {
         hash: String,
         size: u64,
-        crypto: Option<BlobCrypto>,
+        crypto: BlobCrypto,
         audio_kind: AudioKind,
     },
     Video {
         hash: String,
         size: u64,
-        crypto: Option<BlobCrypto>,
+        crypto: BlobCrypto,
     },
     Redact {
         target: String,
@@ -483,7 +486,6 @@ impl Payload {
         crypto: BlobCrypto,
         audio_kind: AudioKind,
     ) -> Self {
-        let crypto = Some(crypto);
         match kind {
             MediaKind::Photo => Payload::Photo { hash, size, crypto },
             MediaKind::Audio => Payload::Audio { hash, size, crypto, audio_kind },
@@ -519,12 +521,12 @@ impl Payload {
         }
     }
 
-    /// The encryption envelope of a media payload, if any.
+    /// The encryption envelope of a media payload (`None` for every other payload).
     pub fn blob_crypto(&self) -> Option<&BlobCrypto> {
         match self {
             Payload::Photo { crypto, .. }
             | Payload::Audio { crypto, .. }
-            | Payload::Video { crypto, .. } => crypto.as_ref(),
+            | Payload::Video { crypto, .. } => Some(crypto),
             _ => None,
         }
     }
@@ -553,6 +555,15 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_without_crypto_is_not_a_photo() {
+        // Only pre-encryption journals had these; the engine no longer reads them (see tools/migrate, migration 001).
+        let p: Payload = serde_json::from_str(r#"{"type":"photo","hash":"ab","size":3}"#).map(|v: serde_json::Value| split_payload(&EventKind::Capture, v).0).unwrap();
+        assert!(matches!(p, Payload::Unknown { .. }), "{p:?}");
+        let ok = Payload::media(MediaKind::Photo, "ab".into(), 3, BlobCrypto::placeholder());
+        assert!(matches!(ok, Payload::Photo { .. }));
+    }
 
     /// A `kind`/payload `type` this build has never heard of must still
     /// round-trip losslessly: store it, read it back, and re-serialize it

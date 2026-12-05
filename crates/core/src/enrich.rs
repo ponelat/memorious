@@ -92,7 +92,7 @@ mod tests {
             .append_local(
                 j.device_id(),
                 EventKind::Capture,
-                Payload::Audio { hash: "cafe".into(), size: 9, crypto: None, audio_kind: crate::event::AudioKind::Voice },
+                Payload::Audio { hash: "cafe".into(), size: 9, crypto: crate::event::BlobCrypto::placeholder(), audio_kind: crate::event::AudioKind::Voice },
                 will_enrich,
             )
             .unwrap()
@@ -149,7 +149,7 @@ mod tests {
             seq: 1,
             recorded_at: now_ms(),
             kind: EventKind::Capture,
-            payload: Payload::Photo { hash: "beef".into(), size: 4, crypto: None },
+            payload: Payload::Photo { hash: "beef".into(), size: 4, crypto: crate::event::BlobCrypto::placeholder() },
             will_enrich: true,
             extra: Default::default(),
             payload_extra: Default::default(),
@@ -185,7 +185,7 @@ mod tests {
                 Payload::Audio {
                     hash: "beat".into(),
                     size: 9,
-                    crypto: None,
+                    crypto: crate::event::BlobCrypto::placeholder(),
                     audio_kind: crate::event::AudioKind::Music,
                 },
                 false,

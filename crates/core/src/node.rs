@@ -1688,7 +1688,7 @@ impl Node {
             .context("no capture references this blob")?;
         let original = payload
             .blob_crypto()
-            .context("media predates encryption — run `memorious migrate-encrypt`")?;
+            .context("not a media payload")?;
         // A master-password rotation since this was captured leaves the
         // original envelope wrapped under the old key forever (events are
         // immutable) — try every envelope this capture has had for the one
@@ -1719,11 +1719,9 @@ impl Node {
             .ok_or(BlobOpenError::Unreferenced)?;
         let kind = payload.media_kind().ok_or(BlobOpenError::Unreferenced)?;
         let len = payload.media_len().ok_or(BlobOpenError::Unreferenced)?;
-        let original = payload.blob_crypto().ok_or_else(|| {
-            BlobOpenError::Unavailable(anyhow::anyhow!(
-                "media predates encryption — run `memorious migrate-encrypt`"
-            ))
-        })?;
+        let original = payload
+            .blob_crypto()
+            .ok_or_else(|| BlobOpenError::Unavailable(anyhow::anyhow!("not a media payload")))?;
         let (ck, nonce_base) = self
             .journal
             .unwrap_capture_blob_keys(&capture_event_id, original)
@@ -3195,7 +3193,7 @@ mod tests {
                 Payload::Photo {
                     hash: Hash::from_bytes([0xAB; 32]).to_hex(),
                     size: 1024,
-                    crypto: None,
+                    crypto: crate::event::BlobCrypto::placeholder(),
                 },
                 false,
             )

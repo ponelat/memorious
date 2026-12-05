@@ -369,7 +369,7 @@ mod tests {
         capture(Payload::Audio {
             hash: "a".into(),
             size: 1,
-            crypto: None,
+            crypto: crate::event::BlobCrypto::placeholder(),
             audio_kind: AudioKind::Voice,
         })
     }
@@ -378,7 +378,7 @@ mod tests {
         capture(Payload::Audio {
             hash: "m".into(),
             size: 1,
-            crypto: None,
+            crypto: crate::event::BlobCrypto::placeholder(),
             audio_kind: AudioKind::Music,
         })
     }
@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn music_and_photos_are_never_evicted_by_transcript() {
         let m = music();
-        let p = capture(Payload::Photo { hash: "p".into(), size: 1, crypto: None });
+        let p = capture(Payload::Photo { hash: "p".into(), size: 1, crypto: crate::event::BlobCrypto::placeholder() });
         for e in [&m, &p] {
             let f = CaptureFacts {
                 transcript_local_ms: Some(0),
@@ -474,7 +474,7 @@ mod tests {
     fn only_voice_wants_transcription() {
         assert!(wants_transcription(&voice()));
         assert!(!wants_transcription(&music()));
-        let p = capture(Payload::Photo { hash: "p".into(), size: 1, crypto: None });
+        let p = capture(Payload::Photo { hash: "p".into(), size: 1, crypto: crate::event::BlobCrypto::placeholder() });
         assert!(wants_transcription(&p));
     }
 
@@ -482,7 +482,7 @@ mod tests {
     fn audio_kind_defaults_to_voice_on_the_wire() {
         // Pre-2026-08-23 events carry no `audio_kind`; they must read as voice
         // and must serialize back without the field (old peers stay happy).
-        let old = r#"{"type":"audio","hash":"h","size":3}"#;
+        let old = r#"{"type":"audio","hash":"h","size":3,"crypto":{"ck":"AAAA","nonce":"AAAA"}}"#;
         let p: Payload = serde_json::from_str(old).unwrap();
         assert_eq!(p.audio_kind(), Some(AudioKind::Voice));
         assert_eq!(serde_json::to_string(&p).unwrap(), old);
@@ -490,7 +490,7 @@ mod tests {
         let m = Payload::Audio {
             hash: "h".into(),
             size: 3,
-            crypto: None,
+            crypto: crate::event::BlobCrypto::placeholder(),
             audio_kind: AudioKind::Music,
         };
         let s = serde_json::to_string(&m).unwrap();
@@ -508,12 +508,12 @@ mod tests {
                 .append_local(j.device_id(), EventKind::Capture, p, false)
                 .unwrap()
         };
-        let voice = add(Payload::Audio { hash: "v".into(), size: 1, crypto: None, audio_kind: AudioKind::Voice });
-        let silent = add(Payload::Audio { hash: "s".into(), size: 1, crypto: None, audio_kind: AudioKind::Voice });
-        let untranscribed = add(Payload::Audio { hash: "u".into(), size: 1, crypto: None, audio_kind: AudioKind::Voice });
-        let music = add(Payload::Audio { hash: "m".into(), size: 1, crypto: None, audio_kind: AudioKind::Music });
-        let photo = add(Payload::Photo { hash: "p".into(), size: 1, crypto: None });
-        let trashed = add(Payload::Photo { hash: "t".into(), size: 1, crypto: None });
+        let voice = add(Payload::Audio { hash: "v".into(), size: 1, crypto: crate::event::BlobCrypto::placeholder(), audio_kind: AudioKind::Voice });
+        let silent = add(Payload::Audio { hash: "s".into(), size: 1, crypto: crate::event::BlobCrypto::placeholder(), audio_kind: AudioKind::Voice });
+        let untranscribed = add(Payload::Audio { hash: "u".into(), size: 1, crypto: crate::event::BlobCrypto::placeholder(), audio_kind: AudioKind::Voice });
+        let music = add(Payload::Audio { hash: "m".into(), size: 1, crypto: crate::event::BlobCrypto::placeholder(), audio_kind: AudioKind::Music });
+        let photo = add(Payload::Photo { hash: "p".into(), size: 1, crypto: crate::event::BlobCrypto::placeholder() });
+        let trashed = add(Payload::Photo { hash: "t".into(), size: 1, crypto: crate::event::BlobCrypto::placeholder() });
         j.annotate(&voice.event_id, "the transcript").unwrap();
         j.annotate(&silent.event_id, "").unwrap();
         j.annotate(&music.event_id, "[Music]").unwrap();

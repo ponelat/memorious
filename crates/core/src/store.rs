@@ -931,7 +931,7 @@ mod tests {
                 Payload::Photo {
                     hash: "deadbeef".into(),
                     size: 123,
-                    crypto: None,
+                    crypto: crate::event::BlobCrypto::placeholder(),
                 },
                 true,
             )

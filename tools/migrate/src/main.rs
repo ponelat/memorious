@@ -241,7 +241,7 @@ mod tests {
         let new_hash = match &photo.payload {
             Payload::Photo { hash, size, crypto } => {
                 assert_eq!(*size, media.len() as u64);
-                assert!(crypto.is_some());
+                assert!(!crypto.ck.is_empty() && !crypto.nonce.is_empty());
                 hash.clone()
             }
             other => panic!("expected photo, got {other:?}"),
