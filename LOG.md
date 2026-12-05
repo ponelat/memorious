@@ -1,5 +1,29 @@
 # LOG
 
+## 2026-12-04 (web peer RSS)
+
+- **The always-on peer decoded the whole log, ink included, on paths that run
+  with no browser connected.** `Journal::open` proved the master password by
+  scanning every event (twice). The startup peer ping and every `/api/status`
+  health/peers poll then did it again, per peer, to count how far behind they
+  were (`events_missing_from` → `Vec<Event>`). A stroke is a few kilobytes, under
+  glibc's mmap threshold, so each thread's arena kept its copy after the `Vec`
+  was dropped. Open runs on the main thread and the ping on another, which is
+  two copies. Export and a sync to a behind peer each built a third. Measured
+  on a 19MB ink payload: decoding the log grew anonymous RSS by ~64MB and did
+  not give it back; the same open + peer-behind check after the fix keeps
+  under 6MB, and streaming the archive does too (`crates/core/tests/log_rss.rs`).
+- **What changed.** Password proof, "events this peer lacks", retention,
+  enrichment and media accounting read the rows they need (kind + target, or a
+  `COUNT`) and never the strokes. Sync sends the missing log 32 events at a
+  time; export writes it 64 events at a time and drops the store lock between
+  pages. Status slices no longer
+  `block_on` the runtime from the blocking pool, and a burst of the same slice
+  shares one computation.
+- **Still buffered on purpose.** One capture upload (multipart, 64MB cap), one
+  photo normalize, and one `GET /api/ink/{period}` of a period the browser has
+  not cached yet. `MALLOC_ARENA_MAX` is not required for the idle case.
+
 ## 2026-10-25 (related terms: "also about")
 
 - **Query expansion without an LLM.** FTS5's `fts5vocab` already lists every distinct

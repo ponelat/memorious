@@ -155,8 +155,9 @@ impl Journal {
             return Ok(false);
         }
         // new media captures the last report did not cover
-        for e in self.store.all_events()? {
-            if e.blob_hash().is_some() && last.heads.get(&e.device_id).copied().unwrap_or(0) < e.seq {
+        let heads = self.store.media_capture_heads()?;
+        for (device, seq) in heads {
+            if last.heads.get(&device).copied().unwrap_or(0) < seq {
                 return Ok(true);
             }
         }
@@ -174,7 +175,7 @@ impl Journal {
         let me = self.device_id().to_string();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        let mut events: Vec<_> = self.store.all_events()?.into_iter().filter(|e| e.blob_hash().is_some()).collect();
+        let mut events: Vec<_> = self.store.events_of_kind("capture")?.into_iter().filter(|e| e.blob_hash().is_some()).collect();
         events.sort_by(|a, b| (a.recorded_at, &a.event_id).cmp(&(b.recorded_at, &b.event_id)));
         for e in events {
             let hash = e.blob_hash().unwrap().to_string();

@@ -399,14 +399,10 @@ impl Journal {
 
     /// Every proof annotation in the log, latest first.
     fn password_proofs(&self) -> Result<Vec<Event>> {
-        let mut proofs: Vec<Event> = self
-            .store
-            .all_events()?
-            .into_iter()
-            .filter(|e| matches!(&e.payload, Payload::Annotation { target, .. } if target == PASSWORD_PROOF_TARGET))
-            .collect();
-        proofs.sort_by(|a, b| (b.recorded_at, &b.event_id).cmp(&(a.recorded_at, &a.event_id)));
-        Ok(proofs)
+        // The target is indexed by the annotation row, not by reading the canvas.
+        // `Journal::open` calls this on every start; a full-log scan retained the
+        // ink log in the allocator (see tests/log_rss.rs).
+        self.store.annotation_events(PASSWORD_PROOF_TARGET)
     }
 
     fn parse_proof(e: &Event) -> Result<BlobCrypto> {
@@ -425,7 +421,7 @@ impl Journal {
             .iter()
             .map(|e| format!("{}{}:{}h", if e.device_id == self.device_id { "self-" } else { "" }, &e.device_id[..e.device_id.len().min(12)], (now - e.recorded_at) / 3_600_000))
             .collect();
-        let others = self.store.all_events().map(|v| v.iter().filter(|e| e.device_id != self.device_id).count()).unwrap_or(0);
+        let others = self.store.count_events_except_device(&self.device_id).unwrap_or(0);
         format!("{} proofs [{}], {} events from other devices", proofs.len(), list.join(", "), others)
     }
 
@@ -478,16 +474,12 @@ impl Journal {
                 .context("master password doesn't match this journal")?;
             return Ok(true);
         }
-        for ev in self.store.all_events()? {
-            if ev.device_id == self.device_id {
-                continue;
-            }
-            if let Some(crypto) = ev.payload.blob_crypto() {
-                candidate
-                    .unwrap(crypto)
-                    .context("master password doesn't match this journal")?;
-                return Ok(true);
-            }
+        if let Some(ev) = self.store.first_foreign_media(&self.device_id)? {
+            let crypto = ev.payload.blob_crypto().context("foreign media capture has no content-key envelope")?;
+            candidate
+                .unwrap(crypto)
+                .context("master password doesn't match this journal")?;
+            return Ok(true);
         }
         Ok(false)
     }
@@ -507,13 +499,7 @@ impl Journal {
         if self.password_proof()?.is_some() {
             return Ok(());
         }
-        let creator = self
-            .store
-            .all_events()?
-            .into_iter()
-            .min_by(|a, b| (a.recorded_at, &a.event_id).cmp(&(b.recorded_at, &b.event_id)))
-            .map(|first| first.device_id == self.device_id)
-            .unwrap_or(true);
+        let creator = self.store.earliest_device_id()?.map(|id| id == self.device_id).unwrap_or(true);
         if proven || creator {
             self.write_password_proof()?;
         }
@@ -616,9 +602,9 @@ impl Journal {
             Vec::new()
         } else {
             self.store
-                .all_events()?
+                .events_of_kind("capture")?
                 .into_iter()
-                .filter(|e| e.kind == EventKind::Capture && e.payload.blob_crypto().is_some())
+                .filter(|e| e.payload.blob_crypto().is_some())
                 .filter(|e| {
                     let original = e.payload.blob_crypto().expect("filtered");
                     self.latest_capture_envelope(&e.event_id, original).map(|c| c.root.is_none()).unwrap_or(false)
@@ -802,7 +788,7 @@ impl Journal {
     pub fn peer_events_missing(&self, peer_heads: &crate::store::Heads) -> Result<u64> {
         // Housekeeping a node writes on its own (where it can be reached, what media it lacks, releases) is not "waiting to be sent" as
         // far as health goes: it is published after each sync, so it would otherwise make every peer look one event behind.
-        Ok(self.store.events_missing_from(peer_heads)?.iter().filter(|e| !is_housekeeping(e)).count() as u64)
+        Ok(self.store.count_substantive_missing(peer_heads)?)
     }
 
     /// Sum of heads: how many events the log holds across all devices.
@@ -854,7 +840,7 @@ impl Journal {
         let pending = match self.store.meta_get("last_sync_heads")? {
             Some(bytes) => {
                 let then: crate::store::Heads = serde_json::from_slice(&bytes).unwrap_or_default();
-                self.store.events_missing_from(&then)?.iter().any(|e| !is_housekeeping(e))
+                self.store.count_substantive_missing(&then)? > 0
             }
             None => true,
         };
@@ -1104,12 +1090,17 @@ impl Journal {
 
     /// Entry count and time span of the visible timeline.
     pub fn timeline(&self) -> Result<TimelineStats> {
-        let list = self.list()?; // (recorded_at, event_id) order
+        let (entries, first, last) = self.store.capture_timeline()?;
         Ok(TimelineStats {
-            entries: list.len(),
-            first_recorded_at: list.first().map(|e| e.recorded_at),
-            last_recorded_at: list.last().map(|e| e.recorded_at),
+            entries: entries as usize,
+            first_recorded_at: first,
+            last_recorded_at: last,
         })
+    }
+
+    /// How many captures have been redacted. The status slice wants the count, not the entries.
+    pub fn trash_len(&self) -> Result<usize> {
+        Ok(self.store.redacted_capture_count()? as usize)
     }
 
     /// Disk footprint of the database and blob store: what the journal's content takes, not the empty stores' own overhead. The
@@ -1352,7 +1343,7 @@ mod tests {
 
 
 /// Events a node writes on its own account (see `mesh.rs`, `release.rs`, `accounting.rs`): they travel with the log but never make a
-/// peer "behind" or the traffic light "pending".
+/// peer "behind" or the traffic light "pending". The SQL twin is `HOUSEKEEPING_SQL` in `store.rs`.
 pub fn is_housekeeping(e: &crate::event::Event) -> bool {
     matches!(
         &e.payload,

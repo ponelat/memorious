@@ -1914,12 +1914,13 @@ impl Node {
             }
         }
 
-        // Send what the peer is missing.
-        let to_send = if peer_receive == Some(false) { Vec::new() } else { self.journal.store.events_missing_from(&peer_heads)? };
-        for ev in to_send {
-            write_msg(&mut send, &Msg::Event(ev)).await?;
-            report.sent += 1;
-        }
+        // Send what the peer is missing, a page at a time. The whole missing log used to
+        // sit in one Vec for the length of a relay transfer (minutes, on a rate-limited relay).
+        report.sent += if peer_receive == Some(false) {
+            0
+        } else {
+            write_missing_events(&self.journal.store, &peer_heads, &mut send).await?
+        };
         write_msg(&mut send, &Msg::EndEvents).await?;
         send.finish()?;
 
@@ -2165,7 +2166,7 @@ impl Node {
             "network": journal.network_name(),
             "retention": journal.retention_policy()?,
             "entries": timeline.entries,
-            "trash": journal.trash()?.len(),
+            "trash": journal.trash_len()?,
             "heads": journal.store.heads()?,
             "events_total": journal.events_total()?,
             "media": self.media_held().await?,
@@ -2250,7 +2251,7 @@ impl Node {
                 let timeline = journal.timeline()?;
                 serde_json::json!({ "entries": timeline.entries, "timeline": timeline })
             }
-            "trash" => serde_json::json!({ "trash": journal.trash()?.len() }),
+            "trash" => serde_json::json!({ "trash": journal.trash_len()? }),
             "storage" => serde_json::json!({ "storage": journal.storage_usage()? }),
             _ => return Ok(None),
         }))
@@ -2866,16 +2867,9 @@ impl ProtocolHandler for SyncProto {
         .map_err(acc)?;
         let i_am_write_only = self.journal.is_write_only().map_err(acc)?;
 
-        // Send the initiator what it's missing.
-        let to_send = if initiator_receive == Some(false) {
-            Vec::new() // the initiator is write-only
-        } else {
-            self.journal.store.events_missing_from(&heads).map_err(acc)?
-        };
-        for ev in to_send {
-            write_msg(&mut send, &Msg::Event(ev))
-                .await
-                .map_err(acc)?;
+        // Send the initiator what it's missing, a page at a time (see write_missing_events).
+        if initiator_receive != Some(false) {
+            write_missing_events(&self.journal.store, &heads, &mut send).await.map_err(acc)?;
         }
         write_msg(&mut send, &Msg::EndEvents)
             .await
@@ -2954,6 +2948,30 @@ impl ProtocolHandler for SyncProto {
 
 // Wire frames are JSON: `Payload` is internally tagged (`#[serde(tag = "type")]`),
 // which postcard cannot decode (needs deserialize_any).
+/// How many events one sync page holds. Small enough that a slow relay never
+/// has the whole canvas log resident, large enough that a caught-up peer is one query.
+const EVENT_PAGE: u32 = 32;
+
+/// Write every event `peer_heads` lacks, then return how many were sent.
+/// Pages are fetched, written, and dropped before the next page is read, so the
+/// sqlite lock is not held across the network and the heap stays one page deep.
+async fn write_missing_events(store: &crate::store::Store, peer_heads: &crate::store::Heads, send: &mut SendStream) -> Result<usize> {
+    let mut after: Option<(String, u64)> = None;
+    let mut sent = 0usize;
+    loop {
+        let batch = store.events_missing_page(peer_heads, after.as_ref().map(|(d, s)| (d.as_str(), *s)), EVENT_PAGE)?;
+        if batch.is_empty() {
+            break;
+        }
+        for ev in batch {
+            after = Some((ev.device_id.clone(), ev.seq));
+            write_msg(send, &Msg::Event(ev)).await?;
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+
 async fn write_msg(send: &mut SendStream, msg: &Msg) -> Result<()> {
     let bytes = serde_json::to_vec(msg)?;
     send.write_all(&(bytes.len() as u32).to_le_bytes()).await?;
