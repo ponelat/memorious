@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use crate::journal::Journal;
 use crate::node::AddrWire;
-use crate::oauth::random_token;
+use crate::crypto::random_token;
 use crate::search::Embedder;
 use crate::store::now_ms;
 

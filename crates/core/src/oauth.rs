@@ -42,11 +42,7 @@ struct Grant {
     expires_at: i64,
 }
 
-pub fn random_token() -> String {
-    let mut b = [0u8; 32];
-    rand::rng().fill_bytes(&mut b);
-    BASE64URL_NOPAD.encode(&b)
-}
+pub use crate::crypto::random_token;
 
 fn hash(token: &str) -> String {
     blake3::hash(token.as_bytes()).to_hex().to_string()

@@ -107,6 +107,7 @@ async fn parallel_media_reads_do_not_hold_every_blob() {
             relay_urls: vec![],
             public_lookup: false,
             local_discovery: false,
+            ..Default::default()
         })
         .unwrap();
     let node = Node::spawn_with_gc_interval(journal, Duration::from_secs(3600))

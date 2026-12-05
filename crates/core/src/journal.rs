@@ -1145,8 +1145,11 @@ impl Journal {
         Ok(StorageUsage { db_bytes, blobs_bytes })
     }
 
-    // ---- browser passcode ----
+    // ---- browser passcode (server peers only) ----
+}
 
+#[cfg(feature = "server")]
+impl Journal {
     /// Set the browser passcode. Stores only the blake3 hash; latest token-set wins.
     pub fn set_passcode(&self, passcode: &str) -> Result<Event> {
         self.store.append_local(
@@ -1347,6 +1350,7 @@ mod tests {
         assert_eq!(s.blobs_bytes, 0, "no media captured yet: {s:?}");
     }
 
+    #[cfg(feature = "server")]
     #[test]
     fn passcode_latest_token_set_wins() {
         let dir = tempdir().unwrap();

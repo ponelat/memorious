@@ -37,3 +37,13 @@ fn the_only_key_exchange_group_is_the_hybrid() {
     assert_eq!(names.len(), 1, "{names:?}");
     assert!(names[0].contains("MLKEM"), "{names:?}");
 }
+
+#[test]
+fn the_mobile_crate_builds_the_engine_without_the_server_feature() {
+    let manifest = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../mobile/Cargo.toml")).unwrap();
+    let line = manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("memorious-core = {") && !l.contains("open-door"))
+        .expect("mobile depends on the engine");
+    assert!(line.contains("default-features = false"), "the iPhone/iPad binary must not carry server-only code: {line}");
+}

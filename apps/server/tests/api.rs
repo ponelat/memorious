@@ -119,7 +119,7 @@ async fn status_carries_stats_names_and_net_config() {
     assert!(v["timeline"]["first_recorded_at"].is_i64());
     assert!(v["peers"].is_array());
     assert_eq!(v["net"]["relay_mode"], "default");
-    assert_eq!(v["net"]["public_lookup"], true);
+    assert_eq!(v["net"]["public_lookup"], false, "no third party by default");
 
     // Rename this device through the API; the new name shows up in status.
     let resp = router
@@ -814,16 +814,16 @@ async fn master_password_rotate_and_adopt_over_http() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // A second peer that hasn't adopted yet: wrong guess is rejected...
+    // A second peer that hasn't adopted yet...
     let dir2 = tempfile::tempdir().unwrap();
     let secret = state.node.journal().secret();
     let jb = Journal::init_with_secret(&dir2.path().join("b"), secret, "pw").unwrap();
     let b = Node::spawn(jb).await.unwrap();
-    b.sync_with(&state.node.addr()).await.unwrap();
-    assert!(b.journal().adopt_master_password("not-it").is_err());
-
-    // ...the real new password is accepted.
+    // The door moved with the password: a device still on the old one is refused until it adopts the new one.
+    assert!(b.sync_with(&state.node.addr()).await.is_err());
+    assert!(b.journal().password_stale().unwrap(), "and it sees the keys were changed");
     b.journal().adopt_master_password("new-pw").unwrap();
+    b.sync_with(&state.node.addr()).await.unwrap();
     b.shutdown().await;
 }
 
@@ -1102,6 +1102,7 @@ async fn peers_can_be_marked_optional_and_health_follows() {
         )
     };
     assert_eq!(post(r#"{"endpoint_id":"peer-a","required":false}"#).await.unwrap().status(), StatusCode::OK);
+    state.status_cache.lock().unwrap().clear(); // status slices are cached for a moment; this asks for the change
     let v = get_status().await;
     assert_eq!(v["peers"][0]["required"], false);
     assert_eq!(v["health"]["color"], "green", "an optional peer cannot make it red");
@@ -1109,6 +1110,7 @@ async fn peers_can_be_marked_optional_and_health_follows() {
     assert_eq!(v["health"]["peers"], 1);
 
     assert_eq!(post(r#"{"endpoint_id":"peer-a","required":true}"#).await.unwrap().status(), StatusCode::OK);
+    state.status_cache.lock().unwrap().clear();
     assert_eq!(get_status().await["health"]["color"], "red");
 
     // Malformed body is a client error, not a 500.

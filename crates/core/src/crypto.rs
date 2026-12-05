@@ -528,3 +528,11 @@ pub mod door_proof {
         n
     }
 }
+
+/// A fresh 256-bit random token, base64url without padding (agent keys, OAuth tokens, codes).
+pub fn random_token() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 32];
+    rand::rng().fill_bytes(&mut b);
+    data_encoding::BASE64URL_NOPAD.encode(&b)
+}
