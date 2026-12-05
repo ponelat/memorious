@@ -2815,7 +2815,11 @@ impl ProtocolHandler for SyncProto {
                     if !crate::crypto::door_proof::same(&auth, &crate::crypto::door_proof::hello(&door, &their_nonce, &my_nonce)) {
                         tracing::warn!("sync refused: {} did not prove it holds this network's keys ({})", connection.remote_id(), self.journal.network_name());
                         // If it is on a newer epoch, we were the one left behind: remember it, so the app can ask for the new password.
-                        let _ = self.journal.observe_network(&their_network, their_epoch, false);
+                        // Only from a peer this device already lets in: a stranger that knows our endpoint id must not be able to make the
+                        // app ask for a password.
+                        if self.journal.is_peer_allowed(&connection.remote_id().to_string()).unwrap_or(false) {
+                            let _ = self.journal.observe_network(&their_network, their_epoch, false);
+                        }
                         connection.close(VarInt::from(CLOSE_BAD_AUTH), b"bad auth");
                         return Err(AcceptError::from_err(std::io::Error::other(
                             "peer failed journal auth",
@@ -3083,6 +3087,123 @@ mod tests {
         for ip in ["8.8.8.8", "196.25.1.1", "2001:4860::1"] {
             assert!(!is_lan_ip(&ip.parse().unwrap()), "{ip} should not be LAN");
         }
+    }
+
+    // ---- handshake: what a hostile or broken peer can and cannot do ----
+
+    async fn raw_session(target: &EndpointAddr) -> (Endpoint, Connection, SendStream, RecvStream) {
+        let ep = Endpoint::builder(presets::Minimal)
+            .crypto_provider(crate::pq::provider())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let conn = ep.connect(target.clone(), SYNC_ALPN).await.unwrap();
+        let (send, recv) = conn.open_bi().await.unwrap();
+        (ep, conn, send, recv)
+    }
+
+    fn hello_with(ep: &Endpoint, auth: [u8; 32]) -> Msg {
+        Msg::Hello {
+            auth,
+            heads: crate::store::Heads::new(),
+            addr: AddrWire::from_addr(&ep.addr()),
+            device: None,
+            media: None,
+            receive: None,
+            alive: None,
+            network: None,
+            eph: None,
+        }
+    }
+
+    async fn no_ack(recv: &mut RecvStream) -> bool {
+        match tokio::time::timeout(Duration::from_secs(5), read_msg(recv)).await {
+            Ok(Ok(Some(Msg::HelloAck { .. }))) => false,
+            Ok(Ok(Some(Msg::Event(_)))) => false,
+            _ => true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hello_proof_recorded_from_one_session_is_useless_in_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = quiet_node(&dir.path().join("j")).await;
+        let door = node.journal().door();
+        let n1 = crate::crypto::door_proof::nonce();
+
+        // session 1: the proof a legitimate initiator would send
+        let (_ep1, _c1, mut s1, mut r1) = raw_session(&node.addr()).await;
+        write_msg(&mut s1, &Msg::Begin { nonce: n1, network: "x".into(), epoch: 0 }).await.unwrap();
+        let Some(Msg::Challenge { nonce: nr1, .. }) = read_msg(&mut r1).await.unwrap() else { panic!("expected a challenge") };
+        let recorded = crate::crypto::door_proof::hello(&door, &n1, &nr1);
+
+        // session 2: the same initiator nonce and the recorded proof, against the responder's NEW nonce
+        let (ep2, _c2, mut s2, mut r2) = raw_session(&node.addr()).await;
+        write_msg(&mut s2, &Msg::Begin { nonce: n1, network: "x".into(), epoch: 0 }).await.unwrap();
+        let Some(Msg::Challenge { nonce: nr2, .. }) = read_msg(&mut r2).await.unwrap() else { panic!("expected a challenge") };
+        assert_ne!(nr1, nr2, "every session gets a fresh nonce");
+        write_msg(&mut s2, &hello_with(&ep2, recorded)).await.unwrap();
+        assert!(no_ack(&mut r2).await, "a replayed proof must not get an answer");
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_hello_without_a_begin_and_garbage_frames_get_nothing_and_harm_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = quiet_node(&dir.path().join("j")).await;
+        node.journal().capture_text("private").unwrap();
+
+        // Hello first, no Begin
+        let (ep, _c, mut s, mut r) = raw_session(&node.addr()).await;
+        write_msg(&mut s, &hello_with(&ep, [0u8; 32])).await.unwrap();
+        assert!(no_ack(&mut r).await);
+
+        // a frame that claims to be enormous, then bytes that are not JSON
+        let (_ep, _c, mut s, mut r) = raw_session(&node.addr()).await;
+        s.write_all(&(u32::MAX).to_le_bytes()).await.unwrap();
+        assert!(no_ack(&mut r).await);
+        let (_ep, _c, mut s, mut r) = raw_session(&node.addr()).await;
+        s.write_all(&5u32.to_le_bytes()).await.unwrap();
+        s.write_all(b"junk!").await.unwrap();
+        assert!(no_ack(&mut r).await);
+
+        // and the node still serves a proper peer afterwards
+        let dir2 = tempfile::tempdir().unwrap();
+        let other = crate::Journal::init_with_secret(&dir2.path().join("o"), node.journal().secret(), "pw").unwrap();
+        other
+            .set_net_config(&NetConfig { relay_mode: "disabled".into(), relay_urls: vec![], public_lookup: false, local_discovery: false, ..Default::default() })
+            .unwrap();
+        let other = Node::spawn(other).await.unwrap();
+        other.sync_events_with(&node.addr()).await.unwrap();
+        other.shutdown().await;
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_stranger_cannot_make_this_device_ask_for_a_new_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = quiet_node(&dir.path().join("j")).await;
+        node.journal().set_require_approval(true).unwrap();
+
+        // someone who is not let in claims a far newer epoch and fails the door
+        let (ep, _c, mut s, mut r) = raw_session(&node.addr()).await;
+        write_msg(&mut s, &Msg::Begin { nonce: crate::crypto::door_proof::nonce(), network: "ZZZZ-ZZZZ".into(), epoch: 99 }).await.unwrap();
+        let Some(Msg::Challenge { .. }) = read_msg(&mut r).await.unwrap() else { panic!("expected a challenge") };
+        write_msg(&mut s, &hello_with(&ep, [1u8; 32])).await.unwrap();
+        assert!(no_ack(&mut r).await);
+        assert!(!node.journal().password_stale().unwrap(), "a stranger must not be able to trigger the keys-changed prompt");
+
+        // control: the same claim from a peer that IS let in does mark it
+        node.journal().allow_peer(&ep.id().to_string()).unwrap();
+        let (ep2, _c2, mut s2, mut r2) = raw_session(&node.addr()).await;
+        node.journal().allow_peer(&ep2.id().to_string()).unwrap();
+        write_msg(&mut s2, &Msg::Begin { nonce: crate::crypto::door_proof::nonce(), network: "ZZZZ-ZZZZ".into(), epoch: 99 }).await.unwrap();
+        let Some(Msg::Challenge { .. }) = read_msg(&mut r2).await.unwrap() else { panic!("expected a challenge") };
+        write_msg(&mut s2, &hello_with(&ep2, [1u8; 32])).await.unwrap();
+        assert!(no_ack(&mut r2).await);
+        assert!(node.journal().password_stale().unwrap(), "a member that is ahead does");
+        node.shutdown().await;
     }
 
     /// Provider that accepts the blobs ALPN and resets the response stream with
