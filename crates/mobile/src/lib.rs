@@ -511,15 +511,7 @@ impl MobileJournal {
         self.require_network()?;
         Ok(rt().block_on(self.node.probe_peer(&endpoint_id))?.to_text())
     }
-    /// Rotate the network (see `Node::rotate_network`); returns how many devices stay. Blocking: call off the main thread.
-    pub fn rotate_network(&self) -> Result<u32> {
-        Ok(rt().block_on(self.node.rotate_network())? as u32)
-    }
-    /// Rotate, keeping only these peers (endpoint ids); the rest are dropped. Returns how many devices stay. Blocking: call off the main thread.
-    pub fn rotate_network_keeping(&self, keep: Vec<String>) -> Result<u32> {
-        Ok(rt().block_on(self.node.rotate_network_keeping(&keep))? as u32)
-    }
-    /// `{members, rotated_at_ms, listed, waiting}` — the network's size and how far the latest rotation has got.
+    /// `{name, epoch}` — the network's name (the same on every device that has the current keys) and how often the keys were rotated.
     pub fn network_info_json(&self) -> Result<String> {
         let info = self.node.journal().network_info().map_err(JournalError::from)?;
         Ok(serde_json::to_string(&info).map_err(anyhow::Error::from)?)

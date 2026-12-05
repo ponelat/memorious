@@ -245,7 +245,6 @@ pub fn app(state: RouterState, web_dist: Option<PathBuf>) -> Router {
         .route("/network", get(network_info))
         .route("/ephemeral", get(eph_all))
         .route("/ephemeral/{key}", get(eph_get).put(eph_put))
-        .route("/network/rotate", post(rotate_network))
         .route("/knocks/accept", post(accept_knock))
         .route("/knocks/reject", post(reject_knock))
         .route("/peers/history", get(peers_history))
@@ -915,11 +914,6 @@ async fn set_peer_required(
 }
 
 #[derive(Deserialize)]
-struct RotateBody {
-    members: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
 struct EndpointBody {
     endpoint_id: String,
 }
@@ -986,26 +980,11 @@ async fn eph_put(State(state): State<SharedState>, axum::extract::Path(key): axu
     }
 }
 
-/// `GET /api/network` — how big the network is as the log knows it and how far the latest rotation has got (`waiting`: old endpoints
-/// whose devices have not moved yet; they are dialled there until they do).
+/// `GET /api/network` — `{name, epoch}`: the network's name (the same on every device that has the current keys) and how often the
+/// keys were rotated. Rotating keys is `POST /api/master-password/rotate`.
 async fn network_info(State(state): State<SharedState>) -> Response {
     match state.journal().network_info() {
         Ok(info) => Json(info).into_response(),
-        Err(e) => internal(e),
-    }
-}
-
-/// `POST /api/network/rotate` — move every device that is let in to a new door secret and a new endpoint key. Whoever is not let in
-/// (removed, never accepted) is not told and cannot find the others.
-///
-/// Body `{"members": [endpoint ids]}` keeps only those peers (this device always stays); the others are dropped. No body keeps everyone.
-async fn rotate_network(State(state): State<SharedState>, body: Option<Json<RotateBody>>) -> Response {
-    let result = match body.and_then(|Json(b)| b.members) {
-        Some(keep) => state.node.rotate_network_keeping(&keep).await,
-        None => state.node.rotate_network().await,
-    };
-    match result {
-        Ok(n) => Json(json!({ "ok": true, "members": n })).into_response(),
         Err(e) => internal(e),
     }
 }
