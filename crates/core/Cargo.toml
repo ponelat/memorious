@@ -52,6 +52,9 @@ uuid = { version = "1", features = ["v7", "serde"] }
 zeroize = { version = "1", features = ["derive"] }
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 sha2 = "0.11.1"
+
+# Local discovery in Rust: not on iOS, which does DNS-SD in Swift with the system Bonjour API (see src/node/lan.rs).
+[target.'cfg(not(target_os = "ios"))'.dependencies]
 iroh-mdns-address-lookup = "0.6"
 mdns-sd = "0.22"
 

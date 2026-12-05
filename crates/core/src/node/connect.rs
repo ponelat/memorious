@@ -25,6 +25,7 @@ use std::collections::VecDeque;
 use futures_util::stream::FuturesUnordered;
 use iroh::address_lookup::{AddressLookup, DnsAddressLookup};
 use iroh::{EndpointId, TransportAddr};
+#[cfg(not(target_os = "ios"))]
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use n0_future::StreamExt;
 
@@ -35,6 +36,7 @@ const STAGGER: Duration = Duration::from_millis(1200);
 /// Longest a single connect may take.
 const STEP_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long to wait for a local-network announcement.
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 const RESOLVE_LAN: Duration = Duration::from_millis(2500);
 /// How long to wait for the public lookup.
 const RESOLVE_DNS: Duration = Duration::from_secs(4);
@@ -50,8 +52,19 @@ const CACHE_KEY: &str = "addr_cache:";
 /// The address-lookup services this endpoint was built with, kept so a channel can ask one of them alone.
 #[derive(Clone, Default)]
 pub(super) struct Resolvers {
+    #[cfg(not(target_os = "ios"))]
     pub mdns: Option<MdnsAddressLookup>,
     pub dns: Option<Arc<DnsAddressLookup>>,
+}
+
+impl Resolvers {
+    /// Whether this endpoint can ask the local network by itself (never on iOS: Swift does DNS-SD and hands hints in).
+    fn has_mdns(&self) -> bool {
+        #[cfg(not(target_os = "ios"))]
+        return self.mdns.is_some();
+        #[cfg(target_os = "ios")]
+        false
+    }
 }
 
 /// One channel's try.
@@ -242,7 +255,7 @@ impl Node {
             if let Some(a) = known.clone() {
                 push(&mut plans, "known", a);
             }
-            if r.mdns.is_some() {
+            if r.has_mdns() {
                 plans.push(Plan::Lan);
             }
             if r.dns.is_some() {
@@ -313,10 +326,13 @@ impl Node {
         let r = self.resolvers();
         let addr: Result<EndpointAddr, String> = match &plan {
             Plan::Fixed(_, a) => Ok(a.clone()),
+            #[cfg(not(target_os = "ios"))]
             Plan::Lan => match &r.mdns {
                 Some(m) => Self::resolve_one(m, id, RESOLVE_LAN, true).await,
                 None => Err("local discovery is off".into()),
             },
+            #[cfg(target_os = "ios")]
+            Plan::Lan => Err("local discovery is off".into()),
             Plan::Dns => match &r.dns {
                 Some(d) => Self::resolve_one(d.as_ref(), id, RESOLVE_DNS, false).await,
                 None => Err("public lookup is off".into()),
@@ -470,7 +486,7 @@ impl Node {
                 if my_addr.relay_urls().next().is_some() { "connected" } else { "none connected" },
                 cfg.relay_mode
             ),
-            format!("local discovery (mDNS): {}", if r.mdns.is_some() { "on" } else { "off" }),
+            format!("local discovery (mDNS): {}", if r.has_mdns() { "on" } else { "off" }),
             format!("public lookup (DNS): {}", if r.dns.is_some() { "on" } else { "off" }),
             format!(
                 "DNS-SD {}: {}, {} peer(s) announced on this network",
@@ -542,10 +558,13 @@ impl Node {
             let channel = plan.name();
             let resolved: Result<EndpointAddr, String> = match &plan {
                 Plan::Fixed(_, a) => Ok(a.clone()),
+                #[cfg(not(target_os = "ios"))]
                 Plan::Lan => match &r.mdns {
                     Some(m) => Self::resolve_one(m, id, RESOLVE_LAN, true).await,
                     None => Err("local discovery is off".into()),
                 },
+                #[cfg(target_os = "ios")]
+                Plan::Lan => Err("local discovery is off".into()),
                 Plan::Dns => match &r.dns {
                     Some(d) => Self::resolve_one(d.as_ref(), id, RESOLVE_DNS, false).await,
                     None => Err("public lookup is off".into()),

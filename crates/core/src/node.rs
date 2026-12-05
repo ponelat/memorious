@@ -1000,9 +1000,11 @@ async fn bind_endpoint(journal: &Journal, secret_key: SecretKey) -> Result<(Endp
         },
     };
     remember_ports(journal, &endpoint);
+    #[cfg_attr(target_os = "ios", allow(unused_mut))]
     let mut resolvers = connect::Resolvers::default();
     // not on iOS: raw multicast there needs Apple's entitlement; the app uses the system Bonjour instead (lan.rs)
-    if cfg.local_discovery && !cfg!(target_os = "ios") {
+    #[cfg(not(target_os = "ios"))]
+    if cfg.local_discovery {
         // best effort: a host with no multicast (a container, a locked-down network) simply has no local discovery
         match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(endpoint.id()) {
             Ok(mdns) => {
