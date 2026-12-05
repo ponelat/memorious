@@ -300,6 +300,57 @@ per blob: fresh random 32-byte content key (CK), wrapped by KWK into the capture
   *this* device currently holds, so a peer that hasn't adopted yet keeps reading old media
   exactly as before; nothing breaks by lagging.
 
+### Sealed sync payloads (decided 2026-12-05)
+
+Rotating the password means: "from now on, what I write is encrypted differently, to protect it
+from a device still on the old password." Key rewrap (above) only covered media; text and every
+other payload crossed sync in the clear, so a device on the old password kept seeing new entries.
+This closes that gap. It is a *content* guarantee, not revocation: a device on the old password is
+still a peer and keeps syncing; cutting a device off is rotating the network keys, a separate matter.
+
+- **Seal at the sync boundary, not in storage.** On egress each event's payload is sealed
+  (XChaCha20-Poly1305) under the sender's current *epoch key*, a blake3 subkey of the master key
+  (context `payload-seal`). On ingest a device that holds the epoch key opens it and stores the
+  plaintext event in SQLCipher exactly as today. Nothing is stored sealed in the event log's own
+  tables, so every read path (stream, search, enrichment, trash, annotations, FFI) is unchanged.
+- **Per event, not per batch.** Sync is set-difference over individual events; a batch blob could
+  not be split again when forwarding. The envelope stays in the clear — `event_id`, `device_id`,
+  `seq`, `recorded_at`, `kind`, plus `epoch` (a short blake3 id of the epoch key, not the key) —
+  the metadata a peer needs to hold, count, dedupe and forward. The payload (and `payload_extra`,
+  `will_enrich`) are inside the seal. The seal's AAD is the envelope, so a payload cannot be
+  moved onto another event. `Payload::Sealed { epoch, nonce, ct }` is the wire form only.
+- **Stale devices park, they do not drop.** A device with no key for `epoch` stores the event in a
+  side table (`sealed_events`: envelope + sealed bytes, opaque), counts it, serves it onward to
+  other peers verbatim, and reports `sealed_waiting` in status ("N entries waiting for the new
+  password"). When it adopts the new password (`adopt_master_password`), it opens the parked events
+  and ingests them in place; no re-sync. Event ids and seq numbers advance as normal so heads
+  and sync health stay truthful.
+- **Forwarding.** An event ingested in plaintext is re-sealed under the forwarder's *current* epoch
+  when sent on. A parked event is forwarded in its original sealed form, so a device never needs
+  a key to relay.
+- **Epoch key chain.** Rotation appends one `epoch_chain` infra event: all previous epoch keys,
+  wrapped under the new epoch's KWK. A device that missed A→B→C adopts C and can then open
+  events sealed under A or B. Each epoch key is itself derivable only from that epoch's password,
+  so the chain is as strong as the newest password. A device that rotated keeps its old epoch
+  keys in memory only for the session and in the chain event on disk.
+- **Old data is not retracted.** Events the old-password device already holds stay readable there;
+  nothing before the rotation is re-sealed. The claim is exactly: *content written after a
+  rotation is unreadable to a device that lacks the new password.* Metadata (who, when, kind, sizes)
+  is visible to every peer by design.
+- **Wire & compatibility: still ALPN `memorious/sync/1`.** Owner is the only user and upgrades every
+  client himself, so no bump and no mixed-fleet tolerance: every peer must run a build that
+  understands `Sealed`. An older build would store a `Sealed` event via the `Unknown` fallback and
+  show nothing. Journals already on disk need no migration (stored events are plaintext as before).
+- **Always sealed, from the first sync.** The ticket grants replication, the password grants
+  reading (see the pairing-ticket note); a ticket-only device must therefore never see payloads
+  in the clear. The password a journal is created with is epoch 0; every egress is sealed, and an
+  unsealed payload arriving from a peer is a protocol error, not a legacy case. A rotation just
+  starts the next epoch.
+- **Authenticity.** Sealing is AEAD, so a peer without the epoch key can neither read nor forge a
+  payload that opens under it. It does not hide *that* an event exists.
+- **Not in scope:** sealing the blob transport (blobs are already ciphertext), the web/server face
+  (follows the engine after App Review), and the network-key rotation / peer revocation.
+
 ## Infra events (decided 2026-09-16)
 
 `EventKind::Infra` is a deliberate, one-time exception to "the four event kinds, no more
