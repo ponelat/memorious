@@ -118,12 +118,16 @@ pub struct BlobCrypto {
     pub ck: String,
     /// base64: 19-byte chunk-nonce base.
     pub nonce: String,
+    /// Which content root wrapped `ck` (see `journal.rs`, "content roots"). Absent = wrapped directly under the password-derived key,
+    /// the way every capture was before roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<u64>,
 }
 
 impl BlobCrypto {
     /// A well-formed but meaningless envelope, for tests that need a media payload and never open its blob.
     pub fn placeholder() -> Self {
-        Self { ck: "AAAA".into(), nonce: "AAAA".into() }
+        Self { ck: "AAAA".into(), nonce: "AAAA".into(), root: None }
     }
 }
 

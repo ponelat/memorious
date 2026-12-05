@@ -2,7 +2,8 @@ use memorious_core::journal::Journal;
 use tempfile::tempdir;
 
 fn fresh(path: &std::path::Path) -> Journal {
-    Journal::init_with_secret(path, [7u8; 32], "old-pw").unwrap()
+    // the creator of a journal: it makes the first content root (a device that only joined has none until it has synced)
+    Journal::init(path, "old-pw").unwrap()
 }
 
 /// What an iPhone does: change the password, keep using the app, get killed (no clean close), reopen.

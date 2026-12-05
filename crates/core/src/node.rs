@@ -1806,6 +1806,8 @@ impl Node {
         let result = self.sync_events_with_inner(addr, &reached).await;
         if result.is_ok() {
             self.note_good(addr).await;
+            // a key change by another device may have just arrived with its new content roots
+            let _ = self.journal.load_roots();
         }
         guard.finish(result.as_ref().err().map(|e| format!("{e:#}")));
         result
@@ -2895,6 +2897,7 @@ impl ProtocolHandler for SyncProto {
             .await
             .map_err(acc)?;
         send.finish()?;
+        let _ = self.journal.load_roots();
 
         // Events are converged both ways at this point — a real contact.
         let _ = self.journal.record_sync_contact(

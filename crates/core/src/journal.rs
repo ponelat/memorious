@@ -160,6 +160,8 @@ pub struct Journal {
     /// this in place (`rotate_master_password`/`adopt_master_password`)
     /// while `Journal` is shared behind `Arc<Node>`.
     pub(crate) keys: std::sync::RwLock<KeySet>,
+    /// The content roots this device can open (see "content roots" below), by id. Loaded from the log; never written to disk.
+    roots: std::sync::RwLock<std::collections::BTreeMap<u64, [u8; crypto::KEY_LEN]>>,
 }
 
 /// Progress of a master-password change in this process: (done, total) steps. (0, 0) when none has run.
@@ -178,6 +180,7 @@ impl Journal {
         // every later device must pass (see `prove_password`).
         journal.write_password_proof()?;
         journal.store.meta_set(PASSWORD_VERIFIED, b"1")?;
+        journal.ensure_roots()?;
         Ok(journal)
     }
 
@@ -224,6 +227,7 @@ impl Journal {
             salt: std::sync::RwLock::new(salt),
             params,
             keys: std::sync::RwLock::new(keys),
+            roots: Default::default(),
         })
     }
 
@@ -287,27 +291,44 @@ impl Journal {
             salt: std::sync::RwLock::new(salt),
             params: keys_file.params,
             keys: std::sync::RwLock::new(keys),
+            roots: Default::default(),
         };
         journal.ensure_password_proof()?;
+        journal.ensure_roots()?;
         Ok(journal)
     }
 
     // ---- media keys ----
 
-    /// Wrap a sealed blob's key material into a capture event's envelope,
-    /// under whichever master password is currently active on this device.
+    /// Wrap a sealed blob's key material into a capture event's envelope: under the newest content root this device holds, or (a device
+    /// that has none yet, such as a joiner that has not synced) directly under the password-derived key.
     pub fn wrap_blob_keys(&self, sealed: &crypto::Sealed) -> Result<BlobCrypto> {
+        if self.roots.read().unwrap().is_empty() {
+            let _ = self.load_roots(); // the creator's roots may have arrived by sync since this was opened
+        }
+        if let Some((id, root)) = self.roots.read().unwrap().iter().next_back() {
+            return crypto::wrap_under_root(root, *id, &sealed.ck, &sealed.nonce_base);
+        }
         self.keys.read().unwrap().wrap(&sealed.ck, &sealed.nonce_base)
     }
 
-    /// Recover a blob's (content key, nonce base) from an envelope — the
-    /// capture's own, or a newer `key_rewrap` superseding it (see
-    /// `current_blob_crypto`).
+    /// Recover a blob's (content key, nonce base) from one envelope: through its content root when it names one (loading roots from the
+    /// log if this device has not seen that one yet), else with the password-derived key.
     pub fn unwrap_blob_keys(
         &self,
         crypto: &BlobCrypto,
     ) -> Result<([u8; crypto::KEY_LEN], [u8; crypto::NONCE_BASE_LEN])> {
-        self.keys.read().unwrap().unwrap(crypto)
+        match crypto.root {
+            None => self.keys.read().unwrap().unwrap(crypto),
+            Some(id) => {
+                if !self.roots.read().unwrap().contains_key(&id) {
+                    self.load_roots()?;
+                }
+                let roots = self.roots.read().unwrap();
+                let root = roots.get(&id).context("content root unavailable — wrong master password, or this device has not caught up with a key change")?;
+                crypto::unwrap_under_root(root, crypto)
+            }
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -499,6 +520,76 @@ impl Journal {
         Ok(())
     }
 
+    // ---- content roots ----
+    //
+    // A capture's content key is wrapped under a **content root**: one random 32-byte key per epoch of the journal (a new one each time
+    // the keys are rotated). All the roots live in one `content_roots` infra event, each wrapped under the password-derived key, so
+    // changing the password re-wraps a handful of keys in ONE event instead of one event per capture. A new capture uses the newest
+    // root; old captures keep the root they were made under, and the new event carries every root so a device with the new password
+    // reads the whole past. A device that has not adopted the new password cannot open the newest event, so it keeps the roots it
+    // already has and reads what it always could, but nothing wrapped under the newer root.
+    //
+    // What this does NOT do: events are immutable, so the old event (roots wrapped under the old password) stays in the log forever;
+    // anyone with the old password and a copy of the log still opens everything from before the rotation.
+
+    const CONTENT_ROOTS: &'static str = "content_roots";
+
+    /// Load the content roots this device can open from the log: the newest `content_roots` event whose roots all open under the
+    /// current keys. Roots already known are kept (an older event never removes one).
+    pub(crate) fn load_roots(&self) -> Result<()> {
+        let events = self.infra_events(Self::CONTENT_ROOTS)?; // oldest first
+        for ev in events.iter().rev() {
+            let Payload::Infra { data, .. } = &ev.payload else { continue };
+            let Some(map) = data.get("roots").and_then(|r| r.as_object()) else { continue };
+            let keys = self.keys.read().unwrap();
+            let mut opened = std::collections::BTreeMap::new();
+            for (id, wrapped) in map {
+                let (Ok(id), Some(w)) = (id.parse::<u64>(), wrapped.as_str()) else { continue };
+                if let Ok(root) = keys.unwrap_root(w) {
+                    opened.insert(id, root);
+                }
+            }
+            drop(keys);
+            if !opened.is_empty() {
+                self.roots.write().unwrap().extend(opened);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the `content_roots` event for `roots`, wrapped under `keys`.
+    fn publish_roots(&self, keys: &KeySet, roots: &std::collections::BTreeMap<u64, [u8; crypto::KEY_LEN]>) -> Result<()> {
+        let mut wrapped = serde_json::Map::new();
+        for (id, root) in roots {
+            wrapped.insert(id.to_string(), serde_json::Value::String(keys.wrap_root(root)?));
+        }
+        self.append_infra(Self::CONTENT_ROOTS, None, serde_json::json!({ "roots": wrapped }))?;
+        Ok(())
+    }
+
+    /// On open: load the roots; if the journal has none at all and this device created it, make root 0 (an older journal gets one the
+    /// first time it is opened by its creator, like the password proof). A joiner leaves it to the creator: roots reach it by sync.
+    fn ensure_roots(&self) -> Result<()> {
+        self.load_roots()?;
+        if !self.roots.read().unwrap().is_empty() || !self.infra_events(Self::CONTENT_ROOTS)?.is_empty() {
+            return Ok(());
+        }
+        let creator = self
+            .store
+            .all_events()?
+            .into_iter()
+            .min_by(|a, b| (a.recorded_at, &a.event_id).cmp(&(b.recorded_at, &b.event_id)))
+            .map(|first| first.device_id == self.device_id)
+            .unwrap_or(true);
+        if creator {
+            let roots = std::collections::BTreeMap::from([(0u64, crypto::new_root()?)]);
+            self.publish_roots(&self.keys.read().unwrap(), &roots)?;
+            *self.roots.write().unwrap() = roots;
+        }
+        Ok(())
+    }
+
     // ---- master password rotation ----
     //
     // The Argon2id salt is a pure function of the journal secret, not the
@@ -518,24 +609,43 @@ impl Journal {
     pub fn rotate_master_password(&self, new_password: &str) -> Result<()> {
         use std::sync::atomic::Ordering::Relaxed;
         let new_keys = KeySet::derive(new_password, &self.salt(), &self.params)?;
-        let events = self.store.all_events()?;
-        // one step per capture, one for re-encrypting the database, one for the proof
-        let total = events.iter().filter(|e| e.kind == EventKind::Capture).count() as u64 + 2;
+        self.load_roots()?;
+        // Captures made before content roots (their key is wrapped straight under the password) are moved under the newest root once,
+        // here, one `key_rewrap` each; after that a rotation never touches a capture again.
+        let legacy: Vec<Event> = if self.roots.read().unwrap().is_empty() {
+            Vec::new()
+        } else {
+            self.store
+                .all_events()?
+                .into_iter()
+                .filter(|e| e.kind == EventKind::Capture && e.payload.blob_crypto().is_some())
+                .filter(|e| {
+                    let original = e.payload.blob_crypto().expect("filtered");
+                    self.latest_capture_envelope(&e.event_id, original).map(|c| c.root.is_none()).unwrap_or(false)
+                })
+                .collect()
+        };
+        // legacy captures, one step each, plus: roots, database, proof
+        let total = legacy.len() as u64 + 3;
         ROTATE_PROGRESS.0.store(0, Relaxed);
         ROTATE_PROGRESS.1.store(total, Relaxed);
-        for ev in events {
-            if ev.kind != EventKind::Capture {
-                continue;
-            }
+        let (cur_id, cur_root) = self.roots.read().unwrap().iter().next_back().map(|(i, r)| (*i, *r)).context("this device has no content root yet: sync with another device first")?;
+        for ev in legacy {
             ROTATE_PROGRESS.0.fetch_add(1, Relaxed);
-            let Some(original) = ev.payload.blob_crypto() else { continue };
+            let original = ev.payload.blob_crypto().expect("filtered");
             let current = self.latest_capture_envelope(&ev.event_id, original)?;
             let (ck, nonce_base) = self.keys.read().unwrap().unwrap(&current)?;
-            let rewrapped = new_keys.wrap(&ck, &nonce_base)?;
+            let rewrapped = crypto::wrap_under_root(&cur_root, cur_id, &ck, &nonce_base)?;
             self.append_infra("key_rewrap", Some(&ev.event_id), serde_json::to_value(&rewrapped)?)?;
         }
+        // A new root for everything captured from now on, and ONE event with every root under the new password.
+        let mut roots = self.roots.read().unwrap().clone();
+        roots.insert(cur_id + 1, crypto::new_root()?);
+        self.publish_roots(&new_keys, &roots)?;
+        ROTATE_PROGRESS.0.fetch_add(1, Relaxed);
         self.store.rekey(&new_keys.db_key_hex())?;
         *self.keys.write().unwrap() = new_keys;
+        *self.roots.write().unwrap() = roots;
         self.store.meta_set(PASSWORD_VERIFIED, b"1")?;
         ROTATE_PROGRESS.0.fetch_add(1, Relaxed);
         // Moves the proof forward under the new key, so any device that
@@ -562,6 +672,7 @@ impl Journal {
         *self.keys.write().unwrap() = candidate_keys;
         self.store.meta_set(PASSWORD_VERIFIED, b"1")?;
         self.clear_stale()?;
+        let _ = self.load_roots(); // the newest roots arrive with the next sync; what is already held keeps working
         Ok(())
     }
 
@@ -598,17 +709,16 @@ impl Journal {
         rewraps.retain(|e| {
             matches!(&e.payload, Payload::Infra { target: Some(t), .. } if t == capture_event_id)
         });
-        let keys = self.keys.read().unwrap();
         for candidate in rewraps.iter().rev() {
             let Payload::Infra { data, .. } = &candidate.payload else {
                 unreachable!("filtered to Payload::Infra above")
             };
             let Ok(envelope) = serde_json::from_value::<BlobCrypto>(data.clone()) else { continue };
-            if let Ok(unwrapped) = keys.unwrap(&envelope) {
+            if let Ok(unwrapped) = self.unwrap_blob_keys(&envelope) {
                 return Ok(unwrapped);
             }
         }
-        keys.unwrap(original).context(
+        self.unwrap_blob_keys(original).context(
             "content key won't unwrap — wrong master password, or this device hasn't \
              adopted a master-password rotation yet",
         )
@@ -1142,11 +1252,19 @@ mod tests {
         // on one device unwraps on the other (the sync story for media).
         let sealed = crate::crypto::seal(b"pixels").unwrap();
         let envelope = a.wrap_blob_keys(&sealed).unwrap();
+        // The key is wrapped under a content root, and roots reach a joiner with the log: until then it cannot open it.
+        assert!(b.unwrap_blob_keys(&envelope).is_err(), "no roots before the first sync");
+        for ev in a.store.all_events().unwrap() {
+            b.store.insert_remote(&ev).unwrap();
+        }
         let (ck, nb) = b.unwrap_blob_keys(&envelope).unwrap();
         assert_eq!(ck, sealed.ck);
         assert_eq!(nb, sealed.nonce_base);
         // A device joined with the wrong password cannot unwrap.
         let c = Journal::init_with_secret(&dir.path().join("c"), a.secret(), "typo").unwrap();
+        for ev in a.store.all_events().unwrap() {
+            c.store.insert_remote(&ev).unwrap();
+        }
         assert!(c.unwrap_blob_keys(&envelope).is_err());
     }
 

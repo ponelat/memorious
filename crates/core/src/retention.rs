@@ -549,7 +549,7 @@ mod tests {
         assert_eq!(j.retention_policy().unwrap(), RetentionPolicy::PHONE);
         // The policy itself never enters the log.
         let events = j.store.all_events().unwrap();
-        assert!(events.iter().all(|e| e.kind == EventKind::Annotation), "only the journal's own proof");
+        assert!(events.iter().all(|e| e.kind == EventKind::Annotation || e.kind == EventKind::Infra), "only the journal's own proof and content roots");
         assert!(!events.iter().any(|e| serde_json::to_string(e).unwrap().contains("voice_audio")), "no windows in the log");
     }
 

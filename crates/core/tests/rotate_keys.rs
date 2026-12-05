@@ -14,8 +14,11 @@ async fn rotate_keys_shuts_out_whoever_is_not_told_and_takes_back_whoever_is() {
     let jc = Journal::init_with_secret(&dir.path().join("c"), ja.secret(), "old").unwrap();
     let jd = Journal::init_with_secret(&dir.path().join("d"), ja.secret(), "old").unwrap();
     let (a, b, c, d) = (Node::spawn(ja).await.unwrap(), Node::spawn(jb).await.unwrap(), Node::spawn(jc).await.unwrap(), Node::spawn(jd).await.unwrap());
-    for n in [&b, &c, &d] {
-        n.sync_events_with(&a.addr()).await.unwrap();
+    // Names settle on the smallest one seen; in a star around A that takes two rounds (the first leaves A holding the smallest).
+    for _ in 0..2 {
+        for n in [&b, &c, &d] {
+            n.sync_events_with(&a.addr()).await.unwrap();
+        }
     }
     let (old_door, old_name) = (a.journal().door(), a.journal().network_name());
     for n in [&b, &c, &d] {
@@ -78,4 +81,45 @@ async fn two_devices_that_joined_at_different_moments_settle_on_one_name() {
     assert_eq!(a.journal().network_name(), b.journal().network_name());
     a.shutdown().await;
     b.shutdown().await;
+}
+
+#[tokio::test]
+async fn rotating_rewraps_roots_not_captures_and_new_captures_are_closed_to_the_old_password() {
+    use memorious_core::event::MediaKind;
+    let dir = tempdir().unwrap();
+    let ja = Journal::init(&dir.path().join("a"), "old").unwrap();
+    let jb = Journal::init_with_secret(&dir.path().join("b"), ja.secret(), "old").unwrap();
+    let (a, b) = (Node::spawn(ja).await.unwrap(), Node::spawn(jb).await.unwrap());
+    let before = a.capture_blob(MediaKind::Photo, b"before".to_vec()).await.unwrap();
+    let before_hash = before.blob_hash().unwrap().to_string();
+    b.sync_with(&a.addr()).await.unwrap();
+    assert_eq!(b.blob_bytes(&before_hash).await.unwrap(), b"before");
+    let events_before = a.journal().store.all_events().unwrap().len();
+
+    a.journal().rotate_master_password("new").unwrap();
+    let events_after = a.journal().store.all_events().unwrap().len();
+    // roots event + the password proof; no event per capture
+    assert!(events_after - events_before <= 2, "rotation wrote {} events", events_after - events_before);
+
+    let after = a.capture_blob(MediaKind::Photo, b"after".to_vec()).await.unwrap();
+    let after_hash = after.blob_hash().unwrap().to_string();
+    assert_eq!(a.blob_bytes(&before_hash).await.unwrap(), b"before", "the past is still readable");
+    assert_eq!(a.blob_bytes(&after_hash).await.unwrap(), b"after");
+
+    // B adopts the new password, syncs, and reads both: the past through the roots event, the new capture through the new root.
+    b.journal().adopt_master_password("new").unwrap();
+    b.sync_with(&a.addr()).await.unwrap();
+    assert_eq!(b.blob_bytes(&before_hash).await.unwrap(), b"before");
+    assert_eq!(b.blob_bytes(&after_hash).await.unwrap(), b"after");
+    a.shutdown().await;
+    b.shutdown().await;
+
+    // Reopened with the new password, the roots come back from the log.
+    let a2 = Journal::open(&dir.path().join("a"), "new").unwrap();
+    let env = after.payload.blob_crypto().unwrap().clone();
+    assert!(env.root.is_some(), "a capture is wrapped under a content root");
+    assert!(a2.unwrap_blob_keys(&env).is_ok());
+    // The old password opens the old journal but not the new root: what was captured after the change is closed to it.
+    let old_view = Journal::open(&dir.path().join("a"), "old");
+    assert!(old_view.is_err(), "the database was re-keyed");
 }

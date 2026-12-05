@@ -27,6 +27,7 @@ const DB_KEY_CONTEXT: &str = "memorious db key v1";
 const WRAP_KEY_CONTEXT: &str = "memorious wrap key v1";
 const LOCAL_KEY_CONTEXT: &str = "memorious local cache key v1";
 const DOOR_CONTEXT: &str = "memorious door v2";
+const ROOT_WRAP_CONTEXT: &str = "memorious content root wrap v1";
 const AUTH_HELLO_CONTEXT: &[u8] = b"memorious auth v2 hello";
 const AUTH_ACK_CONTEXT: &[u8] = b"memorious auth v2 ack";
 /// First byte of a sealed local file: the format, so it can change.
@@ -100,46 +101,86 @@ impl KeySet {
         data_encoding::HEXLOWER.encode(&self.db_key)
     }
 
-    /// Wrap a fresh content key into the base64 form carried by capture events.
+    /// Wrap a content key directly under the password-derived key (the form every capture had before content roots; password proofs
+    /// and captures made before a device has any root still use it).
     pub fn wrap(&self, ck: &[u8; KEY_LEN], nonce_base: &[u8; NONCE_BASE_LEN]) -> Result<BlobCrypto> {
-        let cipher = XChaCha20Poly1305::new((&self.kwk).into());
-        let mut nonce = [0u8; WRAP_NONCE_LEN];
-        rand::rngs::OsRng.try_fill_bytes(&mut nonce)?;
-        let ct = cipher
-            .encrypt(XNonce::from_slice(&nonce), ck.as_slice())
-            .map_err(|_| anyhow::anyhow!("wrap content key"))?;
-        let mut wrapped = nonce.to_vec();
-        wrapped.extend_from_slice(&ct);
-        Ok(BlobCrypto {
-            ck: data_encoding::BASE64.encode(&wrapped),
-            nonce: data_encoding::BASE64.encode(nonce_base),
-        })
+        wrap_under(&self.kwk, None, ck, nonce_base)
     }
 
-    /// Recover (content key, nonce base) from a capture event's envelope.
-    /// Fails authentication if this device's master password differs from the
-    /// one the capturing device used — the only cross-device password check.
+    /// Recover (content key, nonce base) from an envelope wrapped directly under the password-derived key.
+    /// Fails authentication if this device's master password differs from the one the capturing device used — the only cross-device
+    /// password check.
     pub fn unwrap(&self, crypto: &BlobCrypto) -> Result<([u8; KEY_LEN], [u8; NONCE_BASE_LEN])> {
-        let wrapped = data_encoding::BASE64
-            .decode(crypto.ck.as_bytes())
-            .context("blob crypto: ck base64")?;
-        if wrapped.len() != WRAP_NONCE_LEN + KEY_LEN + TAG_LEN {
-            bail!("blob crypto: wrapped ck has wrong length");
-        }
-        let cipher = XChaCha20Poly1305::new((&self.kwk).into());
-        let ck_vec = cipher
-            .decrypt(XNonce::from_slice(&wrapped[..WRAP_NONCE_LEN]), &wrapped[WRAP_NONCE_LEN..])
-            .map_err(|_| anyhow::anyhow!("content key won't unwrap — wrong master password?"))?;
-        let ck: [u8; KEY_LEN] = ck_vec.as_slice().try_into().expect("32-byte ck");
-        let nb_vec = data_encoding::BASE64
-            .decode(crypto.nonce.as_bytes())
-            .context("blob crypto: nonce base64")?;
-        let nonce_base: [u8; NONCE_BASE_LEN] = nb_vec
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("blob crypto: nonce base has wrong length"))?;
-        Ok((ck, nonce_base))
+        unwrap_under(&self.kwk, crypto)
     }
+
+    /// Wrap a content root under the password-derived key: base64 of `nonce (24) | ciphertext + tag`.
+    pub fn wrap_root(&self, root: &[u8; KEY_LEN]) -> Result<String> {
+        let key = zeroize::Zeroizing::new(blake3::derive_key(ROOT_WRAP_CONTEXT, &self.kwk));
+        let cipher = XChaCha20Poly1305::new((&*key).into());
+        let mut nonce = [0u8; WRAP_NONCE_LEN];
+        rand::rngs::OsRng.try_fill_bytes(&mut nonce)?;
+        let ct = cipher.encrypt(XNonce::from_slice(&nonce), root.as_slice()).map_err(|_| anyhow::anyhow!("wrap content root"))?;
+        let mut out = nonce.to_vec();
+        out.extend_from_slice(&ct);
+        Ok(data_encoding::BASE64.encode(&out))
+    }
+
+    /// Open what [`Self::wrap_root`] made. Fails for another password.
+    pub fn unwrap_root(&self, wrapped: &str) -> Result<[u8; KEY_LEN]> {
+        let raw = data_encoding::BASE64.decode(wrapped.as_bytes()).context("content root: base64")?;
+        if raw.len() != WRAP_NONCE_LEN + KEY_LEN + TAG_LEN {
+            bail!("content root: wrong length");
+        }
+        let key = zeroize::Zeroizing::new(blake3::derive_key(ROOT_WRAP_CONTEXT, &self.kwk));
+        let cipher = XChaCha20Poly1305::new((&*key).into());
+        let v = cipher
+            .decrypt(XNonce::from_slice(&raw[..WRAP_NONCE_LEN]), &raw[WRAP_NONCE_LEN..])
+            .map_err(|_| anyhow::anyhow!("content root won't unwrap — wrong master password?"))?;
+        Ok(v.as_slice().try_into().expect("32-byte root"))
+    }
+}
+
+/// A fresh random content root.
+pub fn new_root() -> Result<[u8; KEY_LEN]> {
+    let mut r = [0u8; KEY_LEN];
+    rand::rngs::OsRng.try_fill_bytes(&mut r)?;
+    Ok(r)
+}
+
+/// Wrap a content key under a content root (`root_id` names which one, so a reader finds it).
+pub fn wrap_under_root(root: &[u8; KEY_LEN], root_id: u64, ck: &[u8; KEY_LEN], nonce_base: &[u8; NONCE_BASE_LEN]) -> Result<BlobCrypto> {
+    wrap_under(root, Some(root_id), ck, nonce_base)
+}
+
+/// Recover (content key, nonce base) from an envelope wrapped under `root`.
+pub fn unwrap_under_root(root: &[u8; KEY_LEN], crypto: &BlobCrypto) -> Result<([u8; KEY_LEN], [u8; NONCE_BASE_LEN])> {
+    unwrap_under(root, crypto)
+}
+
+fn wrap_under(key: &[u8; KEY_LEN], root: Option<u64>, ck: &[u8; KEY_LEN], nonce_base: &[u8; NONCE_BASE_LEN]) -> Result<BlobCrypto> {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let mut nonce = [0u8; WRAP_NONCE_LEN];
+    rand::rngs::OsRng.try_fill_bytes(&mut nonce)?;
+    let ct = cipher.encrypt(XNonce::from_slice(&nonce), ck.as_slice()).map_err(|_| anyhow::anyhow!("wrap content key"))?;
+    let mut wrapped = nonce.to_vec();
+    wrapped.extend_from_slice(&ct);
+    Ok(BlobCrypto { ck: data_encoding::BASE64.encode(&wrapped), nonce: data_encoding::BASE64.encode(nonce_base), root })
+}
+
+fn unwrap_under(key: &[u8; KEY_LEN], crypto: &BlobCrypto) -> Result<([u8; KEY_LEN], [u8; NONCE_BASE_LEN])> {
+    let wrapped = data_encoding::BASE64.decode(crypto.ck.as_bytes()).context("blob crypto: ck base64")?;
+    if wrapped.len() != WRAP_NONCE_LEN + KEY_LEN + TAG_LEN {
+        bail!("blob crypto: wrapped ck has wrong length");
+    }
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let ck_vec = cipher
+        .decrypt(XNonce::from_slice(&wrapped[..WRAP_NONCE_LEN]), &wrapped[WRAP_NONCE_LEN..])
+        .map_err(|_| anyhow::anyhow!("content key won't unwrap — wrong master password?"))?;
+    let ck: [u8; KEY_LEN] = ck_vec.as_slice().try_into().expect("32-byte ck");
+    let nb_vec = data_encoding::BASE64.decode(crypto.nonce.as_bytes()).context("blob crypto: nonce base64")?;
+    let nonce_base: [u8; NONCE_BASE_LEN] = nb_vec.as_slice().try_into().map_err(|_| anyhow::anyhow!("blob crypto: nonce base has wrong length"))?;
+    Ok((ck, nonce_base))
 }
 
 impl KeySet {
